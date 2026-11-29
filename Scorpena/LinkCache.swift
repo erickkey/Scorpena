@@ -25,7 +25,7 @@ enum ProbeCache {
     }()
 
     private static func key(_ url: String) -> String {
-        url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        DownloadLink.key(url)
     }
 
     /// Main thread only.
@@ -73,7 +73,7 @@ enum PreviewCache {
     }
 
     private static func key(_ link: String) -> String {
-        let digest = SHA256.hash(data: Data(link.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().utf8))
+        let digest = SHA256.hash(data: Data(DownloadLink.key(link).utf8))
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 

@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 
 /// At launch, as often as the user chose: if old history pictures and abandoned partial
@@ -8,26 +9,71 @@ enum Cleanup {
     private static let threshold: Int64 = 100_000_000
     /// What counts as old.
     private static let age: TimeInterval = 7 * 24 * 3600
+    private static let automaticAge = 2 * age
+    private static let deletionQueue = DispatchQueue(label: "Scorpena.partialCleanup", qos: .utility)
 
-    private static var cutoff: Date { Date().addingTimeInterval(-age) }
+    private static var partialRoots: [URL] {
+        let partial = DownloadManager.partialDir.resolvingSymlinksInPath()
+        return [partial, partial.appendingPathComponent("temp", isDirectory: true)]
+    }
 
-    /// Partial-download items not touched for a week, with their total size.
-    /// Nothing is offered while downloads are waiting or running: their pieces are in use.
-    private static func stalePartials() -> (urls: [URL], bytes: Int64) {
+    private static var stagedRoot: URL {
+        AppSupport.folder.appendingPathComponent("PartialCleanup", isDirectory: true)
+    }
+
+    private static func isStale(_ url: URL, olderThan cutoff: Date, includeEmptyStaging: Bool) -> Bool {
         let fm = FileManager.default
-        var urls: [URL] = []
-        var bytes: Int64 = 0
-        let roots = [DownloadManager.partialDir, DownloadManager.partialDir.appendingPathComponent("temp", isDirectory: true)]
-        for root in roots {
-            let entries = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-            for entry in entries where entry.lastPathComponent != "temp" {
-                let date = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? Date()
-                guard date < cutoff else { continue }
-                urls.append(entry)
-                bytes += size(of: entry)
+        let attrs = try? fm.attributesOfItem(atPath: url.path)
+        if let date = attrs?[.modificationDate] as? Date, date < cutoff { return true }
+        return includeEmptyStaging && url.lastPathComponent.hasPrefix("ready-")
+            && url.deletingLastPathComponent().resolvingSymlinksInPath().path == partialRoots[0].path
+            && (try? fm.contentsOfDirectory(atPath: url.path).isEmpty) == true
+    }
+
+    private static func stalePartials(olderThan cutoff: Date, includeEmptyStaging: Bool = false) -> [URL] {
+        partialRoots.flatMap { root in
+            let entries = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+            return entries.filter {
+                $0.lastPathComponent != "temp" && isStale($0, olderThan: cutoff, includeEmptyStaging: includeEmptyStaging)
             }
         }
-        return (urls, bytes)
+    }
+
+    /// Runs on the main queue so nothing can start between checking the queue and renaming the files.
+    static func stagePartials(_ urls: [URL], queue: DownloadQueue, olderThan cutoff: Date,
+                              includeEmptyStaging: Bool = false) -> URL? {
+        guard !urls.isEmpty, queue.canRemovePartials else { return nil }
+        let batch = stagedRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        guard (try? FileManager.default.createDirectory(at: batch, withIntermediateDirectories: true)) != nil else { return nil }
+        let roots = Set(partialRoots.map { $0.resolvingSymlinksInPath().path })
+        for (index, url) in urls.enumerated() {
+            let parent = url.deletingLastPathComponent().resolvingSymlinksInPath().path
+            guard roots.contains(parent), url.lastPathComponent != "temp",
+                  isStale(url, olderThan: cutoff, includeEmptyStaging: includeEmptyStaging) else { continue }
+            let target = batch.appendingPathComponent(String(index))
+            // A rename changes only filesystem metadata. If it cannot be done, leave the source in place.
+            url.withUnsafeFileSystemRepresentation { sourcePath in
+                target.withUnsafeFileSystemRepresentation { targetPath in
+                    guard let sourcePath, let targetPath else { return }
+                    _ = Darwin.rename(sourcePath, targetPath)
+                }
+            }
+        }
+        return batch
+    }
+
+    static func discardStagedPartials(_ batches: [URL]) {
+        guard !batches.isEmpty else { return }
+        deletionQueue.async {
+            for batch in batches { try? FileManager.default.removeItem(at: batch) }
+        }
+    }
+
+    private static func stageAndDiscard(_ urls: [URL], queue: DownloadQueue, olderThan cutoff: Date,
+                                        includeEmptyStaging: Bool = false) {
+        if let batch = stagePartials(urls, queue: queue, olderThan: cutoff, includeEmptyStaging: includeEmptyStaging) {
+            discardStagedPartials([batch])
+        }
     }
 
     private static func size(of url: URL) -> Int64 {
@@ -64,6 +110,24 @@ enum Cleanup {
     }
 
     static func checkOnLaunch(queue: DownloadQueue) {
+        // A previous launch may have ended between staging and deletion. Capture the list before staging again.
+        let left = (try? FileManager.default.contentsOfDirectory(at: stagedRoot, includingPropertiesForKeys: nil)) ?? []
+        discardStagedPartials(left.filter { UUID(uuidString: $0.lastPathComponent) != nil })
+        guard queue.canRemovePartials else {
+            checkReminder(queue: queue)
+            return
+        }
+        let cutoff = Date().addingTimeInterval(-automaticAge)
+        DispatchQueue.global(qos: .utility).async {
+            let urls = stalePartials(olderThan: cutoff, includeEmptyStaging: true)
+            DispatchQueue.main.async {
+                stageAndDiscard(urls, queue: queue, olderThan: cutoff, includeEmptyStaging: true)
+                checkReminder(queue: queue)
+            }
+        }
+    }
+
+    private static func checkReminder(queue: DownloadQueue) {
         let defaults = UserDefaults.standard
         let now = Date()
         let reminder = Reminder(rawValue: defaults.string(forKey: Reminder.key) ?? "") ?? .weekly
@@ -83,23 +147,23 @@ enum Cleanup {
     }
 
     private static func offer(queue: DownloadQueue, minimum: Int64, completion: @escaping (Bool) -> Void) {
+        let cutoff = Date().addingTimeInterval(-age)
+        let scanPartials = queue.canRemovePartials
         DispatchQueue.global(qos: .utility).async {
-            let idle = DispatchQueue.main.sync { queue.items.isEmpty && queue.busyCount == 0 }
-            let partials = idle ? stalePartials() : (urls: [URL](), bytes: Int64(0))
-            let history = DispatchQueue.main.sync { DownloadHistory.shared.staleSummary(olderThan: cutoff) }
-            let total = partials.bytes + history.bytes
-            let hasEntries = history.count > 0
-            guard total >= minimum || (minimum == 1 && hasEntries) else {
-                DispatchQueue.main.async { completion(false) }
-                return
-            }
+            let urls = scanPartials ? stalePartials(olderThan: cutoff) : []
+            let bytes = urls.reduce(Int64(0)) { $0 + size(of: $1) }
             DispatchQueue.main.async {
+                let idle = queue.canRemovePartials
+                let history = DownloadHistory.shared.staleSummary(olderThan: cutoff)
+                let total = (idle ? bytes : 0) + history.bytes
+                guard total >= minimum || (minimum == 1 && history.count > 0) else {
+                    completion(false)
+                    return
+                }
                 completion(true)
                 CleanupPanel.shared.show(bytes: total) {
                     DownloadHistory.shared.removeEntries(olderThan: cutoff)
-                    DispatchQueue.global(qos: .utility).async {
-                        for url in partials.urls { try? FileManager.default.removeItem(at: url) }
-                    }
+                    if idle { stageAndDiscard(urls, queue: queue, olderThan: cutoff) }
                 }
             }
         }

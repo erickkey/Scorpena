@@ -4,6 +4,33 @@ import AVFoundation
 import AVKit
 import Combine
 
+/// A public, directly seekable format the system player can try without browser credentials.
+struct ProgressivePreview {
+    let url: URL
+    let title: String
+
+    static func select(from info: [String: Any], title: String) -> Self? {
+        guard info["is_live"] as? Bool != true, info["has_drm"] as? Bool != true,
+              let formats = info["formats"] as? [[String: Any]] else { return nil }
+        let candidates = formats.compactMap { format -> (height: Int, url: URL)? in
+            guard format["protocol"] as? String == "https", format["ext"] as? String == "mp4",
+                  let video = format["vcodec"] as? String, video.hasPrefix("avc1") || video == "h264",
+                  let audio = format["acodec"] as? String, audio.hasPrefix("mp4a") || audio == "aac",
+                  let height = format["height"] as? Int, (1...360).contains(height),
+                  format["has_drm"] as? Bool != true,
+                  let raw = format["url"] as? String, let url = URL(string: raw),
+                  url.scheme == "https", let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else { return nil }
+            let allowedHeaders: Set<String> = ["user-agent", "accept", "accept-language", "accept-encoding", "sec-fetch-mode"]
+            for headers in [info["http_headers"], format["http_headers"]] {
+                if let headers = headers as? [String: String],
+                   headers.contains(where: { !allowedHeaders.contains($0.key.lowercased()) && !$0.value.isEmpty }) { return nil }
+            }
+            return (height, url)
+        }
+        return candidates.max(by: { $0.height < $1.height }).map { Self(url: $0.url, title: title) }
+    }
+}
+
 // «Вырезать фрагмент»: a window where the video can be watched (with sound) and the
 // beginning and the end of the wanted part are marked, then only that part is downloaded.
 
@@ -23,13 +50,13 @@ final class TrimPanel {
     private var keyMonitor: Any?
     private var clickMonitor: Any?
 
-    func show(manager: DownloadManager) {
+    func show() {
         NSApp.activate(ignoringOtherApps: true)
         if let window, window.isVisible {
             window.makeKeyAndOrderFront(nil)
             return
         }
-        let model = TrimModel(manager: manager)
+        let model = TrimModel()
         self.model = model
         let hosting = NSHostingController(
             rootView: TrimView(model: model, onClose: { [weak self] in self?.window?.close() })
@@ -105,38 +132,103 @@ final class TrimModel: ObservableObject {
         case failed(String, diskAccess: Bool)
     }
 
-    /// One attempt to prepare the viewing copy; `cancelled` is read by the worker thread.
-    private final class LoadJob {
-        var cancelled = false
-        var process: Process?
+    private struct CopyProblem {
+        let message: String
+        let diskAccess: Bool
+        let issue: DownloadIssue?
     }
 
-    let manager: DownloadManager
+    private struct PlaybackPosition {
+        let time: Double
+        let wasPlaying: Bool
+        let clipEnd: Double?
+    }
+
+    /// One link, with a stream and a local copy that can prepare at the same time.
+    private final class LoadJob {
+        enum StreamState { case waiting, playing, unavailable }
+
+        let url: String
+        let ytDlp: String
+        let ffmpeg: String
+        var stream: StreamState = .waiting
+        var copy: CopyJob?
+        var copyProblem: CopyProblem?
+
+        init(url: String, ytDlp: String, ffmpeg: String) {
+            self.url = url
+            self.ytDlp = ytDlp
+            self.ffmpeg = ffmpeg
+        }
+
+        func cancelCopy() {
+            copy?.cancel()
+            copy = nil
+        }
+    }
+
+    /// Cancellation of the temporary download does not cancel network playback.
+    private final class CopyJob {
+        private let lock = NSLock()
+        private var stopped = false
+        private var process: Process?
+
+        var cancelled: Bool { lock.withLock { stopped } }
+
+        func cancel() {
+            lock.withLock {
+                stopped = true
+                if let process, process.isRunning { process.terminate() }
+            }
+        }
+
+        func run(_ process: Process) -> Bool {
+            lock.withLock {
+                guard !stopped, (try? process.run()) != nil else { return false }
+                self.process = process
+                return true
+            }
+        }
+
+        func didExit() { lock.withLock { process = nil } }
+    }
+
+    let manager = DownloadManager()
     @Published private(set) var phase: Phase = .empty
     @Published private(set) var player: AVPlayer?
     @Published private(set) var duration: Double = 0
     @Published private(set) var current: Double = 0
+    @Published private(set) var bufferedRanges: [Range<Double>] = []
     @Published private(set) var isPlaying = false
     @Published private(set) var title: String?
     @Published var start: Double = 0
     @Published var end: Double = 0
     @Published var startText = "0:00"
     @Published var endText = "0:00"
+    private(set) var duplicateNote = false
     @Published private(set) var queuedNote: String?
     /// A new link is being prepared while the old video stays on the screen (so a corrected typo does
     /// not make the preview vanish); the percent of that preparation, when known.
     @Published private(set) var refreshing = false
     @Published private(set) var refreshPercent: Double?
 
+    private(set) var issue: DownloadIssue?
     private var job: LoadJob?
-    private var tempDir: URL?
+    private var playingTempDir: URL?
     private var loadedLink = ""
     private var timeObserver: Any?
+    private var playerObservation: AnyCancellable?
+    private var bufferObservation: AnyCancellable?
+    private var streamStatus: AnyCancellable?
+    private var streamFailure: AnyCancellable?
+    private var streamBuffering: AnyCancellable?
+    private var copyDeadline: DispatchWorkItem?
+    private var streamDeadline: DispatchWorkItem?
+    private var stallDeadline: DispatchWorkItem?
     private var cancellables = Set<AnyCancellable>()
     private var clipEnd: Double?          // while «Посмотреть фрагмент» is playing
 
-    init(manager: DownloadManager) {
-        self.manager = manager
+    init() {
         // A fresh link is looked at after a short pause; while a video is on the screen, the pause is
         // 3 seconds, so correcting a typo does not make anything happen halfway through.
         LinkField.clip.$text
@@ -149,7 +241,7 @@ final class TrimModel: ObservableObject {
     }
 
     var link: String { LinkField.clip.text.trimmingCharacters(in: .whitespacesAndNewlines) }
-    var linkIsUsable: Bool { ContentView.isPlausibleURLString(link) }
+    var linkIsUsable: Bool { ContentView.isCheckable(link) }
     var section: ClipSection { ClipSection(start: start, end: end) }
     /// The length of the video: from the viewing copy when it is ready, from the quality check before that
     /// (0 = not known yet).
@@ -157,7 +249,7 @@ final class TrimModel: ObservableObject {
     /// A part can be downloaded as soon as the link is usable and the times make sense — the preview
     /// does not have to be ready (the times may be typed in at once).
     var sectionIsValid: Bool {
-        linkIsUsable && end - start >= 0.2 && start >= 0 && (total <= 0 || end <= total + 0.05)
+        linkIsUsable && ClipSection.parse(startText) != nil && ClipSection.parse(endText) != nil && end - start >= 0.2 && start >= 0 && (total <= 0 || end <= total + 0.05)
     }
     /// Playing and the marks on the timeline need the viewing copy.
     var previewReady: Bool { phase == .ready }
@@ -167,6 +259,7 @@ final class TrimModel: ObservableObject {
 
     func linkChanged() {
         guard linkIsUsable else {
+            manager.resetProbe()
             if link.isEmpty { reset() }
             return
         }
@@ -174,11 +267,8 @@ final class TrimModel: ObservableObject {
     }
 
     private func reset() {
-        job?.cancelled = true
-        job?.process?.terminate()
-        job = nil
+        cancelLoad()
         removePlayer()
-        removeTemp()
         loadedLink = ""
         title = nil
         duration = 0; start = 0; end = 0; current = 0
@@ -188,26 +278,29 @@ final class TrimModel: ObservableObject {
         phase = .empty
     }
 
-    /// Prepares a light copy (about 360p, H.264 + AAC) for watching: it plays and scrubs
-    /// instantly whatever the site, and the real download still uses the chosen quality.
+    private func cancelLoad() {
+        job?.cancelCopy()
+        job = nil
+        stopWatchingStream()
+    }
+
+    /// Shows the first seekable preview available. The final clip still uses the chosen quality.
     func load() {
         guard linkIsUsable else { return }
-        let url = link
+        let url = DownloadManager.normalizedURLString(link)
         // A video is on the screen already: it stays (dimmed, with «Готовлю просмотр…») until the new one is ready.
         let hadPreview = phase == .ready && player != nil
         if hadPreview {
-            job?.cancelled = true
-            job?.process?.terminate()
-            job = nil
-            removeTemp()
+            cancelLoad()
         } else {
             reset()
         }
-        loadedLink = url
+        issue = nil
+        loadedLink = link
         manager.resetProbe()
-        manager.probeQuality(urlString: url)     // the sizes shown next to the clip length come from here
         // Prepared a short while ago: shown at once.
         if let hit = PreviewCache.lookup(url) {
+            manager.probeQuality(urlString: url)
             title = hit.title
             show(file: hit.file)
             return
@@ -217,73 +310,207 @@ final class TrimModel: ObservableObject {
             phase = .failed(tr("Внутри программы не хватает файлов. Скачай Scorpena заново."), diskAccess: false)
             return
         }
-        let job = LoadJob()
+        let job = LoadJob(url: url, ytDlp: ytDlp, ffmpeg: ffmpeg)
         self.job = job
         if hadPreview { refreshing = true; refreshPercent = nil } else { phase = .preparing(nil) }
 
+        // Give the stream a head start. A slow lookup should neither delay the backup download
+        // indefinitely nor prevent the stream from being shown when it becomes ready.
+        let copyDeadline = DispatchWorkItem { [weak self, weak job] in
+            guard let self, let job, self.job === job, job.stream == .waiting else { return }
+            self.loadLocalCopy(for: job)
+        }
+        self.copyDeadline = copyDeadline
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: copyDeadline)
+        let streamDeadline = DispatchWorkItem { [weak self, weak job] in
+            guard let self, let job, self.job === job, job.stream == .waiting else { return }
+            self.fallBackToCopy(for: job)
+        }
+        self.streamDeadline = streamDeadline
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: streamDeadline)
+        manager.probeQuality(urlString: url) { [weak self, weak job] preview in
+            guard let self, let job, self.job === job, job.stream == .waiting else { return }
+            if let preview { self.tryStreaming(preview, job: job) }
+            else { self.fallBackToCopy(for: job) }
+        }
+    }
+
+    private func fallBackToCopy(for job: LoadJob) {
+        guard self.job === job, job.stream != .unavailable else { return }
+        let position: PlaybackPosition?
+        if job.stream == .playing {
+            position = PlaybackPosition(time: current, wasPlaying: player?.timeControlStatus != .paused, clipEnd: clipEnd)
+            player?.pause()
+            typedByUser = true
+            refreshing = true
+            refreshPercent = nil
+        } else {
+            position = nil
+        }
+        job.stream = .unavailable
+        stopWatchingStream()
+        if let problem = job.copyProblem { showCopyProblem(problem) }
+        else { loadLocalCopy(for: job, resuming: position) }
+    }
+
+    private func tryStreaming(_ preview: ProgressivePreview, job: LoadJob) {
+        let item = AVPlayerItem(url: preview.url)
+        let candidate = AVPlayer(playerItem: item)
+        let fallback: () -> Void = { [weak self, weak job] in
+            if let job { self?.fallBackToCopy(for: job) }
+        }
+        streamStatus = item.publisher(for: \.status)
+            .combineLatest(item.publisher(for: \.duration), item.publisher(for: \.seekableTimeRanges))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak job] status, time, ranges in
+                guard let self, let job, self.job === job, job.stream != .unavailable else { return }
+                if status == .failed { fallback(); return }
+                guard status == .readyToPlay, job.stream == .waiting else { return }
+                let seconds = time.seconds
+                guard seconds.isFinite, seconds > 0 else { return }
+                let canSeek = ranges.contains {
+                    let range = $0.timeRangeValue
+                    return range.start.seconds <= 0.5 && range.end.seconds >= seconds - 0.5
+                }
+                guard canSeek else { return }
+                self.cancelStartupDeadlines()
+                job.stream = .playing
+                job.cancelCopy()
+                job.copyProblem = nil
+                self.title = preview.title
+                self.show(player: candidate, duration: seconds)
+            }
+        streamFailure = NotificationCenter.default.publisher(for: AVPlayerItem.failedToPlayToEndTimeNotification, object: item)
+            .receive(on: DispatchQueue.main)
+            .sink { _ in fallback() }
+        streamBuffering = candidate.publisher(for: \.timeControlStatus)
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak job, weak candidate] status in
+                guard let self, let job, let candidate, self.job === job,
+                      job.stream == .playing, self.player === candidate else { return }
+                self.stallDeadline?.cancel()
+                if status == .waitingToPlayAtSpecifiedRate {
+                    let deadline = DispatchWorkItem(block: fallback)
+                    self.stallDeadline = deadline
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: deadline)
+                }
+            }
+    }
+
+    private func stopWatchingStream() {
+        cancelStartupDeadlines()
+        streamStatus = nil
+        streamFailure = nil
+        streamBuffering = nil
+        stallDeadline?.cancel()
+        stallDeadline = nil
+    }
+
+    private func cancelStartupDeadlines() {
+        copyDeadline?.cancel()
+        copyDeadline = nil
+        streamDeadline?.cancel()
+        streamDeadline = nil
+    }
+
+    private func loadLocalCopy(for job: LoadJob, resuming position: PlaybackPosition? = nil) {
+        guard job.copy == nil else { return }
+        let copy = CopyJob()
+        job.copy = copy
         let dir = DownloadManager.partialDir.appendingPathComponent("preview-" + UUID().uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        tempDir = dir
-        let ffmpegDir = (ffmpeg as NSString).deletingLastPathComponent
+        let ffmpegDir = (job.ffmpeg as NSString).deletingLastPathComponent
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            defer {
+                if copy.cancelled { try? FileManager.default.removeItem(at: dir) }
+            }
             var log = ""
             var sawAuth = false
+            var safariBlocked = false
             var found: URL?
             var foundTitle: String?
-            for cookieArgs in DownloadManager.metadataCookieArgs() {
-                if job.cancelled { return }
-                let result = Self.downloadViewingCopy(job: job, ytDlp: ytDlp, ffmpegDir: ffmpegDir, url: url, dir: dir,
+            for cookieArgs in DownloadManager.metadataCookieArgs(trySafari: true) {
+                if copy.cancelled { return }
+                let result = Self.downloadViewingCopy(job: copy, ytDlp: job.ytDlp, ffmpegDir: ffmpegDir, url: job.url, dir: dir,
                                                       cookieArgs: cookieArgs) { percent in
                     DispatchQueue.main.async {
-                        guard let self, self.job === job, !job.cancelled else { return }
+                        guard let self, self.job === job, job.copy === copy else { return }
                         if self.refreshing { self.refreshPercent = percent } else { self.phase = .preparing(percent) }
                     }
                 }
-                log += result.log
+                log = result.log
                 if let file = result.file { found = file; foundTitle = result.title; break }
                 let lower = result.log.lowercased()
-                if DownloadManager.isAuthWall(lower) || (lower.contains("operation not permitted") && lower.contains("cookie")) {
+                let blocked = DownloadManager.safariCookiesBlocked(in: lower, cookieArgs: cookieArgs)
+                safariBlocked = safariBlocked || blocked
+                if DownloadManager.isAuthWall(lower) || DownloadManager.browserCookiesFailed(in: lower, cookieArgs: cookieArgs) {
                     sawAuth = true
                     continue
                 }
+                sawAuth = false
+                safariBlocked = false
                 break
             }
-            if job.cancelled { return }
-            var playable = found
-            if let file = found {
-                playable = Self.makePlayable(file: file, ffmpeg: ffmpeg)
-            }
-            // Kept for a day, so the same link does not have to be prepared again.
-            let stored = playable.flatMap { PreviewCache.store(file: $0, link: url, title: foundTitle) }
+            if copy.cancelled { return }
+            let playable = found.flatMap { Self.makePlayable(file: $0, ffmpeg: job.ffmpeg, job: copy) }
+            if copy.cancelled { return }
+            let seconds = playable.map { AVURLAsset(url: $0).duration.seconds } ?? 0
             DispatchQueue.main.async {
-                guard let self, self.job === job, !job.cancelled else { return }
-                if let playable {
+                guard let self, self.job === job, job.copy === copy else {
+                    try? FileManager.default.removeItem(at: dir)
+                    return
+                }
+                job.copy = nil
+                if let playable, seconds.isFinite, seconds > 0 {
+                    job.stream = .unavailable
+                    self.stopWatchingStream()
+                    // Kept for a day, so the same link does not have to be prepared again.
+                    let stored = PreviewCache.store(file: playable, link: job.url, title: foundTitle)
                     self.title = foundTitle
-                    self.show(file: stored ?? playable)
-                    if stored != nil { self.removeTemp() }
+                    self.show(player: AVPlayer(url: stored ?? playable), duration: seconds)
+                    if stored != nil { try? FileManager.default.removeItem(at: dir) }
+                    else { self.playingTempDir = dir }
+                    if let position {
+                        self.seek(to: position.time)
+                        self.clipEnd = position.clipEnd
+                        if position.wasPlaying { self.player?.play() }
+                    }
                 } else {
-                    self.refreshing = false
-                    if hadPreview { self.removePlayer() }
+                    try? FileManager.default.removeItem(at: dir)
+                    let issue = DownloadIssue.classify(log, link: job.url, canChangeQuality: false)
                     let message = sawAuth
-                        ? DownloadManager.authWallMessage(fdaBlocked: !DownloadManager.hasDiskAccess)
+                        ? DownloadManager.authWallMessage(fdaBlocked: safariBlocked, link: job.url)
                         : (DownloadManager.friendlyDownloadError(in: log)
                            ?? tr("Не получилось открыть ролик для просмотра."))
-                    self.phase = .failed(message, diskAccess: sawAuth && !DownloadManager.hasDiskAccess)
+                    let problem = CopyProblem(message: issue?.text ?? message, diskAccess: sawAuth && safariBlocked && issue == nil, issue: issue)
+                    if issue == nil && !sawAuth {
+                        DiagnosticReporter.noteDownloadFailure(category: "ошибка предпросмотра", host: URL(string: job.url)?.host, log: log)
+                    }
+                    job.copyProblem = problem
+                    if job.stream == .unavailable { self.showCopyProblem(problem) }
                 }
             }
         }
     }
 
+    private func showCopyProblem(_ problem: CopyProblem) {
+        refreshing = false
+        removePlayer()
+        issue = problem.issue
+        phase = .failed(problem.message, diskAccess: problem.diskAccess)
+    }
+
     /// Returns the file and the title, or nil with the log of what went wrong.
-    private static func downloadViewingCopy(job: LoadJob, ytDlp: String, ffmpegDir: String, url: String, dir: URL,
+    private static func downloadViewingCopy(job: CopyJob, ytDlp: String, ffmpegDir: String, url: String, dir: URL,
                                             cookieArgs: [String], progress: @escaping (Double) -> Void)
         -> (file: URL?, title: String?, log: String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: ytDlp)
-        p.arguments = [
+        p.arguments = DownloadIssue.liveArguments + [
             "--newline", "--no-color", "--no-playlist", "--no-simulate", "--progress",
-            "--break-match-filters", "ext != unknown_video",   // a link to an ordinary file is not a video
+            "--break-match-filters", DownloadIssue.fileFilter,   // a link to an ordinary file is not a video
             "--ffmpeg-location", ffmpegDir,
             "--retries", "10", "--socket-timeout", "20", "--concurrent-fragments", "5",
             "--print", "before_dl:SCORPENA_TITLE|%(title)s",
@@ -298,7 +525,6 @@ final class TrimModel: ObservableObject {
         let out = Pipe()
         p.standardOutput = out
         p.standardError = out
-        job.process = p
 
         var log = ""
         var title: String?
@@ -319,11 +545,11 @@ final class TrimModel: ObservableObject {
                 }
             }
         }
-        guard (try? p.run()) != nil else { return (nil, nil, "yt-dlp не запустился") }
+        guard job.run(p) else { return (nil, nil, "yt-dlp не запустился") }
         p.waitUntilExit()
         out.fileHandleForReading.readabilityHandler = nil
         queue.sync {}
-        job.process = nil
+        job.didExit()
         guard p.terminationStatus == 0 else { return (nil, nil, log) }
         let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
         let file = files.first { $0.lastPathComponent.hasPrefix("preview.") && !$0.lastPathComponent.hasSuffix(".part") }
@@ -336,26 +562,29 @@ final class TrimModel: ObservableObject {
     }
 
     /// The viewing copy plays in the system player; if the site gave something else, it is converted.
-    private static func makePlayable(file: URL, ffmpeg: String) -> URL? {
+    private static func makePlayable(file: URL, ffmpeg: String, job: CopyJob) -> URL? {
         if AVURLAsset(url: file).isPlayable { return file }
         let out = file.deletingLastPathComponent().appendingPathComponent("preview-play.mp4")
         let p = Process()
         p.executableURL = URL(fileURLWithPath: ffmpeg)
         p.arguments = ["-y", "-i", file.path, "-vf", "scale=-2:360", "-c:v", "libx264", "-preset", "veryfast",
                        "-crf", "30", "-c:a", "aac", "-movflags", "+faststart", out.path]
-        p.standardOutput = Pipe()
-        p.standardError = Pipe()
-        guard (try? p.run()) != nil else { return nil }
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        guard job.run(p) else { return nil }
         p.waitUntilExit()
+        job.didExit()
         return p.terminationStatus == 0 && AVURLAsset(url: out).isPlayable ? out : nil
     }
 
     private func show(file: URL) {
-        refreshing = false
         let item = AVPlayerItem(url: file)
-        let player = AVPlayer(playerItem: item)
-        let seconds = item.asset.duration.seconds
-        duration = seconds.isFinite ? seconds : 0
+        show(player: AVPlayer(playerItem: item), duration: item.asset.duration.seconds)
+    }
+
+    private func show(player: AVPlayer, duration seconds: Double) {
+        refreshing = false
+        duration = seconds.isFinite && seconds > 0 ? seconds : 0
         if typedByUser, end > start + minimumGap {
             // The times were typed in while the preview was being prepared: they stay.
             start = min(start, max(0, duration - minimumGap))
@@ -371,11 +600,50 @@ final class TrimModel: ObservableObject {
         self.player = player
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.04, preferredTimescale: 600),
                                                       queue: .main) { [weak self] time in self?.tick(time.seconds) }
-        player.publisher(for: \.timeControlStatus)
+        playerObservation = player.publisher(for: \.timeControlStatus)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] status in self?.isPlaying = (status == .playing) }
-            .store(in: &cancellables)
+            .sink { [weak self] status in self?.isPlaying = (status != .paused) }
+        if duration > 0, let item = player.currentItem {
+            if (item.asset as? AVURLAsset)?.url.isFileURL == true {
+                bufferedRanges = [0..<duration]
+            } else {
+                let end = duration
+                bufferObservation = item.publisher(for: \.loadedTimeRanges)
+                    .removeDuplicates()
+                    .receive(on: DispatchQueue.main)
+                    .sink { [weak self, weak item] ranges in
+                        guard let self, let item, self.player?.currentItem === item else { return }
+                        // Seeking can replace or temporarily clear AVPlayer's reported ranges.
+                        let updated = Self.bufferedRanges(from: ranges.map(\.timeRangeValue), duration: end,
+                                                          keeping: self.bufferedRanges)
+                        if updated != self.bufferedRanges { self.bufferedRanges = updated }
+                    }
+            }
+        }
         phase = duration > 0 ? .ready : .failed(tr("Не получилось открыть ролик для просмотра."), diskAccess: false)
+    }
+
+    /// Remember the parts reported for this preview and keep gaps that have never been buffered.
+    static func bufferedRanges(from ranges: [CMTimeRange], duration: Double,
+                               keeping previous: [Range<Double>] = []) -> [Range<Double>] {
+        guard duration.isFinite, duration > 0 else { return [] }
+        let valid = ranges.compactMap { range -> Range<Double>? in
+            let lower = range.start.seconds
+            let upper = range.end.seconds
+            guard lower.isFinite, upper.isFinite else { return nil }
+            let start = max(0, lower)
+            let end = min(duration, upper)
+            return start < end ? start..<end : nil
+        }
+        var merged: [Range<Double>] = []
+        for range in (previous + valid).sorted(by: { $0.lowerBound < $1.lowerBound }) {
+            if let previous = merged.last, previous.upperBound >= range.lowerBound {
+                merged[merged.count - 1] = previous.lowerBound..<max(previous.upperBound, range.upperBound)
+            } else {
+                merged.append(range)
+            }
+        }
+        return merged
     }
 
     private func tick(_ time: Double) {
@@ -390,15 +658,15 @@ final class TrimModel: ObservableObject {
     private func removePlayer() {
         if let timeObserver, let player { player.removeTimeObserver(timeObserver) }
         timeObserver = nil
+        playerObservation = nil
+        bufferObservation = nil
+        bufferedRanges = []
         player?.pause()
         player = nil
         isPlaying = false
         clipEnd = nil
-    }
-
-    private func removeTemp() {
-        if let tempDir { try? FileManager.default.removeItem(at: tempDir) }
-        tempDir = nil
+        if let playingTempDir { try? FileManager.default.removeItem(at: playingTempDir) }
+        playingTempDir = nil
     }
 
     func shutdown() {
@@ -488,17 +756,15 @@ final class TrimModel: ObservableObject {
     }
 
     func commitStartText() {
-        guard let value = ClipSection.parse(startText) else { startText = ClipSection.clock(start); return }
+        guard let value = ClipSection.parse(startText) else { return }
         typedByUser = true
-        if phase == .ready { place(start: value, pushingEnd: true) }
-        else { start = max(0, value); startText = ClipSection.clock(start) }
+        start = value
     }
 
     func commitEndText() {
-        guard let value = ClipSection.parse(endText) else { endText = ClipSection.clock(end); return }
+        guard let value = ClipSection.parse(endText) else { return }
         typedByUser = true
-        if phase == .ready { place(end: value, pushingStart: true) }
-        else { end = total > 0 ? min(max(0, value), total) : max(0, value); endText = ClipSection.clock(end) }
+        end = value
     }
 
     /// A step back or forward in the video.
@@ -533,20 +799,23 @@ final class TrimModel: ObservableObject {
     }
 
     func downloadClip(audioOnly: Bool, qualityHeight: Int, stripAudio: Bool, destination: URL) {
+        guard sectionIsValid else { return }
         commitStartText(); commitEndText()      // a time typed a moment ago and not confirmed yet
         guard sectionIsValid else { return }
-        let maxHeight = manager.availableHeights.isEmpty ? nil : (qualityHeight == 0 ? nil : qualityHeight)
+        let maxHeight = manager.selectedHeight(qualityHeight, for: link)
         let item = QueuedDownload(url: link, destination: destination, maxHeight: maxHeight,
                                   audioOnly: audioOnly, stripAudio: stripAudio,
                                   videoFormat: .current, audioFormat: .current,
                                   knownTitle: title, section: section,
                                   expectedBytes: clipExpectedBytes(height: maxHeight, audioOnly: audioOnly))
         if DownloadQueue.shared.isActive(url: link, audioOnly: audioOnly, section: section) {
+            duplicateNote = true
             queuedNote = tr("Этот отрывок уже скачивается или стоит в очереди")
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.queuedNote = nil }
             return
         }
         DownloadQueue.shared.submitUnlessDownloaded(item) { [weak self] in
+            self?.duplicateNote = false
             self?.queuedNote = tr("Фрагмент добавлен в загрузки. Выбери ещё один или закрой окно")
             DispatchQueue.main.asyncAfter(deadline: .now() + 8) { self?.queuedNote = nil }
         }
@@ -696,18 +965,16 @@ struct TrimView: View {
                 }
             case .failed(let message, let diskAccess):
                 VStack(spacing: 10) {
-                    Text(message)
-                        .font(.callout)
-                        .foregroundStyle(.white.opacity(0.85))
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity)
+                    DownloadIssueDetails(codes: model.issue?.countries ?? [], alignment: .center) {
+                        Text(model.issue?.text ?? retranslated(message) ?? message)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .font(.callout)
+                    .foregroundStyle(.white.opacity(0.85))
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
                     if diskAccess {
-                        Button(tr("Открыть настройки")) {
-                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-                                NSWorkspace.shared.open(url)
-                            }
-                        }
+                        Button(tr("Открыть настройки")) { DiskAccessSettings.open() }
                         .buttonStyle(SoftPillStyle(compact: true))
                     }
                 }
@@ -839,8 +1106,12 @@ struct TrimView: View {
         VStack(spacing: 8) {
             // Notes have a line of their own: beside the buttons they squeezed the labels into two lines.
             Group {
-                if let note = model.queuedNote {
-                    Text(note).foregroundStyle(.green)
+                if model.linkIsUsable && ClipSection.parse(model.startText) == nil {
+                    Text(tr("Проверь время начала фрагмента")).foregroundStyle(.red)
+                } else if model.linkIsUsable && ClipSection.parse(model.endText) == nil {
+                    Text(tr("Проверь время конца фрагмента")).foregroundStyle(.red)
+                } else if let note = model.queuedNote {
+                    Text(note).foregroundStyle(model.duplicateNote ? .red : .green)
                 } else {
                     Text(" ")
                 }
@@ -890,6 +1161,20 @@ private struct TrimTimeline: View {
                     // The whole video.
                     Capsule().fill(Color.primary.opacity(0.12)).frame(height: 6)
                         .padding(.horizontal, handleWidth / 2)
+                    // A separate lane stays visible even when the whole clip is selected.
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.primary.opacity(0.10))
+                        ForEach(model.bufferedRanges, id: \.self) { range in
+                            Capsule().fill(Color.primary.opacity(0.38))
+                                .frame(width: CGFloat(range.upperBound - range.lowerBound) * scale, height: 3)
+                                .offset(x: CGFloat(range.lowerBound) * scale)
+                        }
+                    }
+                    .frame(width: usable, height: 3)
+                    .clipShape(Capsule())
+                    .offset(x: handleWidth / 2, y: 7)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
                     // The wanted part.
                     Capsule().fill(Color.accentColor)
                         .frame(width: max(0, CGFloat(model.end - model.start) * scale), height: 6)
@@ -949,24 +1234,26 @@ struct QualityPicker: View {
     let link: String
     @Binding var height: Int
 
+    private var choices: [Int] { PlaylistLink.qualityLimits(for: link) ?? manager.availableHeights }
+
     var body: some View {
         HStack(spacing: 6) {
             Menu {
                 Button { height = 0 } label: {
                     if height == 0 { Label(maxLabel, systemImage: "checkmark") } else { Text(maxLabel) }
                 }
-                ForEach(manager.availableHeights, id: \.self) { h in
+                ForEach(choices, id: \.self) { h in
                     Button { height = h } label: {
                         if height == h { Label(menuLabel(h), systemImage: "checkmark") } else { Text(menuLabel(h)) }
                     }
                 }
             } label: {
-                Text(tr("Выбор качества:") + " " + (height == 0 || !manager.availableHeights.contains(height) ? maxLabel : menuLabel(height)))
+                Text(tr("Выбор качества:") + " " + (height == 0 || !choices.contains(height) ? maxLabel : menuLabel(height)))
                     .font(.caption)
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            .onChange(of: manager.availableHeights) { heights in
+            .onChange(of: choices) { heights in
                 if height != 0, !heights.contains(height) { height = 0 }
             }
             // The turning ring stands beside the menu while the qualities are being counted
@@ -976,7 +1263,7 @@ struct QualityPicker: View {
     }
 
     private var maxLabel: String {
-        guard !manager.availableHeights.isEmpty else { return tr("Максимально доступное") }
+        guard PlaylistLink.qualityLimits(for: link) == nil, !manager.availableHeights.isEmpty else { return tr("Максимально доступное") }
         if let h = manager.availableHeights.first, let bytes = manager.approxSizeByHeight[h] {
             return trf("Максимальное: %@", "≈ " + ContentView.formatBytes(bytes))
         }
@@ -990,7 +1277,7 @@ struct QualityPicker: View {
         case 1440: name = "1440p (2K)"
         default:   name = "\(h)p"
         }
-        if let bytes = manager.approxSizeByHeight[h] { return "\(name), ≈ " + ContentView.formatBytes(bytes) }
+        if PlaylistLink.qualityLimits(for: link) == nil, let bytes = manager.approxSizeByHeight[h] { return "\(name), ≈ " + ContentView.formatBytes(bytes) }
         return name
     }
 }

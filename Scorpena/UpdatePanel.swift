@@ -17,8 +17,6 @@ final class UpdatePanel: ObservableObject {
         case finished(String)           // version now installed
         case rolledBack
         case failed(String)
-        case renamed(canRename: Bool)   // 3.0: the app has a new name
-        case renaming
     }
 
     @Published private(set) var phase: Phase = .confirm("")
@@ -49,32 +47,6 @@ final class UpdatePanel: ObservableObject {
     }
 
     func update(_ phase: Phase) { self.phase = phase }
-
-    /// One-time notice that the app is now called Scorpena. When the file on
-    /// disk can be renamed, the button does that too (and restarts once).
-    func showRenameNotice(canRename: Bool, onClosed: @escaping () -> Void) {
-        onConfirm = { [weak self] in self?.acknowledgeRename(canRename: canRename) }
-        show(.renamed(canRename: canRename), onClosed: onClosed)
-    }
-
-    private func acknowledgeRename(canRename: Bool) {
-        let defaults = UserDefaults.standard
-        guard canRename else {
-            defaults.set(true, forKey: AppRenamer.noticeKey)
-            close()
-            return
-        }
-        update(.renaming)
-        Task {
-            if await AppRenamer.startRename() {
-                defaults.set(true, forKey: AppRenamer.noticeKey)
-                defaults.synchronize()
-                NSApp.terminate(nil)
-            } else {
-                close()   // not now — the notice comes back next launch
-            }
-        }
-    }
 
     func close() {
         window?.close()
@@ -123,7 +95,7 @@ private struct UpdatePanelView: View {
         switch panel.phase {
         case .downloading(let fraction):
             ProgressView(value: fraction).progressViewStyle(.linear)
-        case .verifying, .installing, .renaming:
+        case .verifying, .installing:
             ProgressView().progressViewStyle(.linear)
         default:
             EmptyView()
@@ -142,9 +114,7 @@ private struct UpdatePanelView: View {
         case .rolledBack, .failed:
             DialogButton(title: tr("Закрыть")) { panel.close() }
             DialogButton(title: tr("Скачать вручную"), primary: true) { panel.openDownloadPage() }
-        case .renamed:
-            DialogButton(title: tr("Ладно"), primary: true) { panel.confirm() }
-        case .downloading, .verifying, .installing, .renaming:
+        case .downloading, .verifying, .installing:
             EmptyView()
         }
     }
@@ -158,8 +128,6 @@ private struct UpdatePanelView: View {
         case .installing:            return tr("Ставлю обновление…")
         case .finished(let version): return trf("Готово! Теперь у тебя версия %@ ✅", version)
         case .rolledBack, .failed:   return tr("Обновиться не получилось")
-        case .renamed:               return tr("Программа переименована")
-        case .renaming:              return tr("Переименовываю…")
         }
     }
 
@@ -178,15 +146,9 @@ private struct UpdatePanelView: View {
         case .finished:
             return ""
         case .rolledBack:
-            return tr("Новая версия не запустилась, поэтому вернули прежнюю. Ничего не сломалось, можно скачать новую вручную.")
+            return tr("Обновление не установилось. Сейчас работает прежняя версия.")
         case .failed(let reason):
-            return reason + "\n" + tr("Ничего не сломалось: осталась прежняя версия.")
-        case .renamed(let canRename):
-            return canRename
-                ? tr("Теперь она называется Scorpena – video downloader. Настройки и история на месте. Программа один раз перезапустится. Если рядом осталась старая копия, её можно удалить.")
-                : tr("Теперь она называется Scorpena – video downloader. Настройки и история на месте. Если рядом осталась старая копия, её можно удалить.")
-        case .renaming:
-            return tr("Секунду, сейчас программа перезапустится.")
+            return [reason, tr("Осталась прежняя версия")].filter { !$0.isEmpty }.joined(separator: "\n")
         }
     }
 }

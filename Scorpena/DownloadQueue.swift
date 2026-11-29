@@ -11,9 +11,15 @@ struct PlaylistInfo {
     var folder: URL? = nil
 }
 
+private struct ActiveDownloadKey: Hashable {
+    let link: String
+    let audioOnly: Bool
+    let section: ClipSection?
+}
+
 /// One link waiting for its turn, with the choices made when it was added.
 struct QueuedDownload: Identifiable {
-    let id = UUID()
+    private(set) var id = UUID()
     let url: String
     let destination: URL
     let maxHeight: Int?
@@ -27,6 +33,8 @@ struct QueuedDownload: Identifiable {
     var playlist: PlaylistInfo? = nil
     /// Set when only a part of the video is wanted.
     var section: ClipSection? = nil
+    /// Finished bytes awaiting a destination after a relaunch.
+    var preparedFile: DownloadManager.PreparedFile?
     /// Taken from the saved queue at launch (not added just now).
     var resumedFromSaved = false
     /// The size told by the quality check, when there was one: the bar shows the final size from the start.
@@ -34,6 +42,18 @@ struct QueuedDownload: Identifiable {
 
     var title: String { URL(string: url)?.host ?? url }
     var formatLabel: String { audioOnly ? audioFormat.title : videoFormat.title }
+
+    fileprivate var activeKey: ActiveDownloadKey {
+        ActiveDownloadKey(link: DownloadLink.key(url), audioOnly: audioOnly, section: section)
+    }
+
+    func forRetry() -> Self {
+        var copy = self
+        copy.id = UUID()
+        copy.preparedFile = nil
+        copy.resumedFromSaved = false
+        return copy
+    }
 }
 
 /// Title and cover picture of a link, fetched from the site in the background.
@@ -52,6 +72,9 @@ struct FinishedDownload: Identifiable {
     let note: String
     let image: NSImage?
     let fileURL: URL?
+    let retryItem: QueuedDownload?
+    let needsFullDiskAccess: Bool
+    var issue: DownloadIssue? = nil
 }
 
 /// A download that is running (or paused) on one of the engines.
@@ -80,6 +103,7 @@ final class DownloadQueue: ObservableObject {
 
     /// Links brought back from the last session (so the old «unfinished» offer can stay quiet).
     private(set) var restoredURLs: Set<String> = []
+    private var restoringItems: [QueuedDownload] = []
 
     /// Playlists still in the queue and how many of their videos came through.
     private var playlistSucceeded: [UUID: Int] = [:]
@@ -96,7 +120,16 @@ final class DownloadQueue: ObservableObject {
     var badgeLabel: String? { pendingCount > 0 ? String(pendingCount) : nil }
 
     var managers: [DownloadManager] { (primary.map { [$0] } ?? []) + extras }
+    var onlyPaused: Bool {
+        !running.isEmpty && items.isEmpty && running.allSatisfy { $0.manager.isPaused }
+    }
+    var hasRunningDownloads: Bool { managers.contains { $0.isRunning } }
     var busyCount: Int { managers.filter { $0.isRunning || $0.isPaused }.count }
+
+    var canRemovePartials: Bool {
+        restoringItems.isEmpty && pendingCount == 0 && busyCount == 0
+            && UnfinishedDownload.saved == nil
+    }
 
     static let openFolderKey = "openFolderWhenDone"
     /// Files finished since the queue last went quiet (for «open the folder when it's all done»).
@@ -104,7 +137,7 @@ final class DownloadQueue: ObservableObject {
 
     /// Called when nothing is running or waiting any more: shows what came down, if the setting is on.
     private func revealIfAllDone() {
-        guard busyCount == 0, items.isEmpty else { return }
+        guard running.isEmpty, busyCount == 0, items.isEmpty else { return }
         let files = finishedFiles.filter { FileManager.default.fileExists(atPath: $0.path) }
         finishedFiles = []
         guard UserDefaults.standard.bool(forKey: Self.openFolderKey), !files.isEmpty else { return }
@@ -123,7 +156,6 @@ final class DownloadQueue: ObservableObject {
         primary = manager
         watch(manager)
         restore()
-        DispatchQueue.global(qos: .utility).async { DownloadManager.cleanOldPartials() }
     }
 
     // MARK: Saved between launches
@@ -142,8 +174,10 @@ final class DownloadQueue: ObservableObject {
         var playlistID: UUID?
         var playlistTitle: String?
         var playlistURL: String?
+        var playlistFolder: String?
         var playlistThumbnail: String?
         var playlistDone: Int?   // videos of this playlist already finished before the save
+        var preparedFile: DownloadManager.PreparedFile?
         var paused: Bool?        // was on pause when saved
         var section: ClipSection?
     }
@@ -152,8 +186,14 @@ final class DownloadQueue: ObservableObject {
         AppSupport.folder.appendingPathComponent("queue.json")
     }
 
-    private func save() {
-        let pending = running.map(\.item) + items
+    private func save() { try? persistQueue() }
+
+    func persistQueue() throws {
+        let pending = running.map { job in
+            var item = job.item
+            item.preparedFile = job.manager.preparedFile ?? item.preparedFile
+            return item
+        } + items + restoringItems
         let pausedIDs = Set(running.filter { $0.manager.isPaused }.map(\.item.id))
         let url = Self.storeURL
         guard !pending.isEmpty else {
@@ -166,29 +206,43 @@ final class DownloadQueue: ObservableObject {
                       videoFormat: $0.videoFormat.rawValue, audioFormat: $0.audioFormat.rawValue,
                       knownTitle: $0.knownTitle, thumbnail: $0.thumbnail?.absoluteString,
                       playlistID: $0.playlist?.id, playlistTitle: $0.playlist?.title,
-                      playlistURL: $0.playlist?.listURL, playlistThumbnail: $0.playlist?.thumbnail?.absoluteString,
+                      playlistURL: $0.playlist?.listURL,
+                      playlistFolder: $0.playlist.flatMap { playlistInfo[$0.id]?.folder?.path ?? $0.folder?.path },
+                      playlistThumbnail: $0.playlist?.thumbnail?.absoluteString,
                       playlistDone: $0.playlist.flatMap { playlistSucceeded[$0.id] },
-                      paused: pausedIDs.contains($0.id),
+                      preparedFile: $0.preparedFile,
+                      paused: pausedIDs.contains($0.id) || startPaused.contains($0.id),
                       section: $0.section)
         }
-        if let data = try? JSONEncoder().encode(saved) { try? data.write(to: url, options: .atomic) }
+        try JSONEncoder().encode(saved).write(to: url, options: .atomic)
     }
 
     /// Picks the queue up where the last session left it; downloads carry on from their partial files.
+    @Published private(set) var restoreFailed = false
     private func restore() {
+        guard FileManager.default.fileExists(atPath: Self.storeURL.path) else { return }
         guard let data = try? Data(contentsOf: Self.storeURL),
-              let saved = try? JSONDecoder().decode([SavedItem].self, from: data), !saved.isEmpty else { return }
+              let saved = try? JSONDecoder().decode([SavedItem].self, from: data) else {
+            restoreFailed = true
+            let backup = Self.storeURL.deletingLastPathComponent().appendingPathComponent("queue-broken-" + UUID().uuidString + ".json")
+            try? FileManager.default.copyItem(at: Self.storeURL, to: backup)
+            DiagnosticReporter.report(.dataRead, details: "Очередь")
+            return
+        }
+        guard !saved.isEmpty else { return }
         let restored = saved.map { item in
-            QueuedDownload(url: item.url, destination: URL(fileURLWithPath: item.destination, isDirectory: true),
+            let destination = URL(fileURLWithPath: item.destination, isDirectory: true)
+            return QueuedDownload(url: item.url, destination: destination,
                            maxHeight: item.maxHeight, audioOnly: item.audioOnly, stripAudio: item.stripAudio,
                            videoFormat: VideoFormat(rawValue: item.videoFormat) ?? .mp4,
                            audioFormat: AudioFormat(rawValue: item.audioFormat) ?? .mp3,
                            knownTitle: item.knownTitle, thumbnail: item.thumbnail.flatMap(URL.init(string:)),
                            playlist: item.playlistID.map { id in
                                PlaylistInfo(id: id, title: item.playlistTitle, listURL: item.playlistURL ?? "",
-                                            thumbnail: item.playlistThumbnail.flatMap(URL.init(string:)))
+                                            thumbnail: item.playlistThumbnail.flatMap(URL.init(string:)),
+                                            folder: item.playlistFolder.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? destination)
                            },
-                           section: item.section,
+                           section: item.section, preparedFile: item.preparedFile,
                            resumedFromSaved: true)
         }
         for item in saved {
@@ -198,9 +252,12 @@ final class DownloadQueue: ObservableObject {
         }
         for (item, was) in zip(restored, saved) where was.paused == true { startPaused.insert(item.id) }
         restoredURLs = Set(restored.map(\.url))
+        restoringItems = restored
         // A beat after launch, so the start-up windows come first.
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-            self?.submit(restored)
+            guard let self else { return }
+            self.restoringItems = []
+            self.submit(restored)
         }
     }
 
@@ -224,45 +281,49 @@ final class DownloadQueue: ObservableObject {
     /// Two of those at once would fight over the same partial files. Different parts (clips)
     /// of one video are different downloads: any number of them can wait together.
     func isActive(url: String, audioOnly: Bool, section: ClipSection? = nil) -> Bool {
-        let wanted = url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        func same(_ item: QueuedDownload) -> Bool {
-            item.audioOnly == audioOnly && item.section == section
-                && item.url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == wanted
-        }
-        return items.contains(where: same) || running.contains { same($0.item) }
+        let wanted = ActiveDownloadKey(link: DownloadLink.key(url), audioOnly: audioOnly, section: section)
+        return restoringItems.contains { $0.activeKey == wanted } || items.contains { $0.activeKey == wanted }
+            || running.contains { $0.item.activeKey == wanted }
     }
 
     /// Like `submit`, but when this link was already downloaded with the same choices and the
     /// file is still there, asks first: show the file, or download it once more.
     func submitUnlessDownloaded(_ item: QueuedDownload, onSubmitted: @escaping () -> Void = {}) {
         guard let file = DownloadHistory.shared.existingFile(url: item.url, settingsKey: item.settingsKey) else {
-            submit(item)
-            onSubmitted()
+            if submit([item]) > 0 { onSubmitted() }
             return
         }
         AlreadyDownloadedPanel.shared.ask(file: file) { choice in
             switch choice {
             case .show:
-                FileReveal.show(file)
+                if !FileReveal.show(file) {
+                    let alert = NSAlert()
+                    alert.messageText = FileReveal.missingText(folder: false)
+                    alert.runModal()
+                }
             case .again:
-                self.submit(item)
-                onSubmitted()
+                if self.submit([item]) > 0 { onSubmitted() }
             case .cancel:
                 break
             }
         }
     }
 
-    func submit(_ newItems: [QueuedDownload]) {
-        let newItems = newItems.filter { !isActive(url: $0.url, audioOnly: $0.audioOnly, section: $0.section) }
-        guard !newItems.isEmpty else { return }
-        if busyCount == 0 && items.isEmpty {
+    @discardableResult
+    func submit(_ newItems: [QueuedDownload]) -> Int {
+        var seen = Set<ActiveDownloadKey>()
+        for item in restoringItems + items + running.map(\.item) {
+            seen.insert(item.activeKey)
+        }
+        let newItems = newItems.filter { ContentView.isCheckable($0.url) && seen.insert($0.activeKey).inserted }
+        guard !newItems.isEmpty else { return 0 }
+        if running.isEmpty && busyCount == 0 && items.isEmpty {
             batchTotal = 0
             batchDone = 0
         }
         batchTotal += newItems.count
         for item in newItems {
-            if let playlist = item.playlist { playlistInfo[playlist.id] = playlist }
+            if let playlist = item.playlist, playlistInfo[playlist.id] == nil { playlistInfo[playlist.id] = playlist }
         }
         items.append(contentsOf: newItems)
         for item in newItems {
@@ -274,6 +335,7 @@ final class DownloadQueue: ObservableObject {
             }
         }
         startWhilePossible()
+        return newItems.count
     }
 
     /// Fetches a playlist video's cover once its card is about to be shown.
@@ -355,20 +417,20 @@ final class DownloadQueue: ObservableObject {
         guard !stillGoing, let info = playlistInfo[id] else { return }
         let succeeded = playlistSucceeded[id] ?? 0
         playlistInfo[id] = nil
-        playlistSucceeded[id] = nil
         if succeeded > 0 {
             DownloadHistory.shared.recordPlaylist(url: info.listURL, title: info.title,
                                                   count: succeeded, thumbnail: info.thumbnail, folder: info.folder)
         }
+        discardPlaylistCountsWithoutRetry()
     }
 
     /// More than one download in the current batch, and something still to do.
-    var batchActive: Bool { batchTotal > 1 && busyCount + items.count > 0 }
+    var batchActive: Bool { batchTotal > 1 && pendingCount > 0 }
 
     /// Share of the whole batch that is done, counting the running ones part-way.
     func batchFraction() -> Double {
         guard batchTotal > 0 else { return 0 }
-        let partial = managers.filter { $0.isRunning || $0.isPaused }.map(\.progress).reduce(0, +)
+        let partial = managers.filter { $0.isRunning || $0.isPaused || $0.needsFolder }.map(\.progress).reduce(0, +)
         return min(1, (Double(batchDone) + partial) / Double(batchTotal))
     }
 
@@ -389,28 +451,47 @@ final class DownloadQueue: ObservableObject {
     func cancelAll() {
         let playlists = Set(items.compactMap { $0.playlist?.id })
         items.removeAll()
-        batchTotal = batchDone + busyCount
+        batchTotal = batchDone + running.count
         for manager in managers where manager.isRunning || manager.isPaused { manager.cancel() }
         for id in playlists { finishPlaylistIfDone(id) }
     }
 
     func clearFinished() {
         finished.removeAll()
+        discardPlaylistCountsWithoutRetry()
     }
 
     func removeFinished(_ id: UUID) {
         finished.removeAll { $0.id == id }
+        discardPlaylistCountsWithoutRetry()
+    }
+
+    private func discardPlaylistCountsWithoutRetry() {
+        let retryPlaylists = Set(finished.compactMap { $0.retryItem?.playlist?.id })
+        playlistSucceeded = playlistSucceeded.filter { playlistInfo[$0.key] != nil || retryPlaylists.contains($0.key) }
+    }
+
+    func canRetry(_ download: FinishedDownload) -> Bool {
+        guard let item = download.retryItem else { return false }
+        return !isActive(url: item.url, audioOnly: item.audioOnly, section: item.section)
+    }
+
+    func retry(_ id: UUID) {
+        guard let download = finished.first(where: { $0.id == id }), canRetry(download),
+              let item = download.retryItem else { return }
+        submit(item.forRetry())
+        removeFinished(id)
     }
 
     /// The «готово» sound is for the end of the whole list, not for each file.
     func shouldChime(whenFinishing manager: DownloadManager) -> Bool {
-        items.isEmpty && !managers.contains { $0 !== manager && ($0.isRunning || $0.isPaused) }
+        items.isEmpty && !managers.contains { $0 !== manager && ($0.isRunning || $0.isPaused || $0.needsFolder) }
     }
 
     private func idleManager() -> DownloadManager? {
         // An engine whose finished job hasn't been written up yet isn't free either.
         func idle(_ m: DownloadManager) -> Bool {
-            !m.isRunning && !m.isPaused && !running.contains { $0.manager === m }
+            !m.isRunning && !m.isPaused && !m.needsFolder && !running.contains { $0.manager === m }
         }
         if let primary, idle(primary) { return primary }
         if let free = extras.first(where: idle) { return free }
@@ -428,6 +509,10 @@ final class DownloadQueue: ObservableObject {
             let item = items.removeFirst()
             running.append(RunningJob(item: item, manager: manager))
             manager.recordsHistory = item.playlist == nil
+            if let prepared = item.preparedFile {
+                manager.restorePreparedFile(prepared, item: item)
+                continue
+            }
             if startPaused.remove(item.id) != nil {
                 manager.restorePaused(UnfinishedDownload(
                     url: item.url, destination: item.destination.path, maxHeight: item.maxHeight,
@@ -483,8 +568,13 @@ final class DownloadQueue: ObservableObject {
         // Pause / resume is part of what is saved (the phase changes just after this sink fires).
         DispatchQueue.main.async { [weak self] in self?.save() }
         let succeeded: Bool
+        var failed = false
         var note = ""
         switch phase {
+        case .awaitingFolder:
+            save()
+            objectWillChange.send()
+            return
         case .finished:
             succeeded = true
             note = "Готово"        // looked up with `tr` when shown, so a change of language reaches it
@@ -492,25 +582,29 @@ final class DownloadQueue: ObservableObject {
             succeeded = false
             note = "Отменено"
         case .failed(let message):
-            succeeded = false
-            note = String(message.split(separator: "\n").first ?? "").prefix(110).description
+            succeeded = manager.lastDownloadedFile != nil
+            failed = !succeeded
+            note = message
         default:
             return
         }
-        // The engine sets the finished file just after the phase, so look a beat later.
+        // Let the engine finish publishing the phase before assigning another job to it.
         let job = running.first { $0.manager === manager }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self, weak manager] in
+        let needsFullDiskAccess = failed && manager.needsFullDiskAccess
+        DispatchQueue.main.async { [weak self, weak manager] in
             guard let self else { return }
-            if let job {
+            if let job, self.running.contains(where: { $0.id == job.id }) {
                 // Counted before the job leaves `running`, so the saved queue already knows it.
                 if let playlist = job.item.playlist, succeeded { self.playlistSucceeded[playlist.id, default: 0] += 1 }
                 self.running.removeAll { $0.id == job.id }
-                self.batchDone += 1
-                if let playlist = job.item.playlist {
-                    self.finishPlaylistIfDone(playlist.id)
-                }
+                if succeeded { self.batchDone += 1 }
                 if succeeded, let file = manager?.lastDownloadedFile {
-                    let shown = job.item.playlist != nil ? job.item.destination : file
+                    let folder = file.deletingLastPathComponent()
+                    let shown = job.item.playlist != nil ? folder : file
+                    if let id = job.item.playlist?.id, let original = self.playlistInfo[id]?.folder,
+                       folder.standardizedFileURL.path != original.standardizedFileURL.path {
+                        self.playlistInfo[id]?.folder = folder
+                    }
                     if !self.finishedFiles.contains(shown) { self.finishedFiles.append(shown) }
                 }
                 let preview = self.previews[job.item.id]
@@ -521,9 +615,15 @@ final class DownloadQueue: ObservableObject {
                                      succeeded: succeeded,
                                      note: note,
                                      image: preview?.image,
-                                     fileURL: succeeded ? manager?.lastDownloadedFile : nil),
+                                     fileURL: succeeded ? manager?.lastDownloadedFile : nil,
+                                     retryItem: failed ? job.item : nil,
+                                     needsFullDiskAccess: needsFullDiskAccess, issue: manager?.issue),
                     at: 0)
-                if self.finished.count > 8 { self.finished.removeLast(self.finished.count - 8) }
+                if !failed, self.finished.lazy.filter({ $0.retryItem == nil }).count > 8,
+                   let oldest = self.finished.lastIndex(where: { $0.retryItem == nil }) {
+                    self.finished.remove(at: oldest)
+                }
+                if let playlist = job.item.playlist { self.finishPlaylistIfDone(playlist.id) }
                 self.previews[job.item.id] = nil
             }
             self.startWhilePossible()
@@ -616,6 +716,7 @@ private struct QueueAdder: View {
     @State private var link = ""
     @State private var note: String?
     @State private var noteIsError = false
+    @State private var playlistNeedsAccess = false
     @State private var qualityCheckWork: DispatchWorkItem?
     @StateObject private var prober = DownloadManager()      // checks the quality of the typed link
     @AppStorage(VideoFormat.key) private var videoFormat = VideoFormat.mp4.rawValue
@@ -627,7 +728,7 @@ private struct QueueAdder: View {
         (FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first?.path) ?? NSHomeDirectory()
     @ObservedObject private var languageSettings = LanguageSettings.shared
 
-    private var usable: Bool { ContentView.isPlausibleURLString(link) }
+    private var usable: Bool { ContentView.isCheckable(link) }
 
     var body: some View {
         VStack(spacing: 12) {
@@ -641,6 +742,7 @@ private struct QueueAdder: View {
                     .onSubmit { add() }
                     .onChange(of: link) { _ in
                         prober.resetProbe()
+                        playlistNeedsAccess = false
                         scheduleQualityCheck()
                     }
                 Button { add() } label: { Text(tr("Добавить в очередь")).lineLimit(1) }
@@ -692,16 +794,22 @@ private struct QueueAdder: View {
             .font(.caption)
             .foregroundStyle(.secondary)
 
-            Text(note ?? " ")
-                .font(.caption)
-                .foregroundStyle(noteIsError ? .red : .green)
+            HStack(spacing: 8) {
+                Text(note ?? " ")
+                    .font(.caption)
+                    .foregroundStyle(noteIsError ? .red : .green)
+                if playlistNeedsAccess || prober.needsFullDiskAccess {
+                    Button(tr("Открыть настройки")) { DiskAccessSettings.open() }
+                        .buttonStyle(SoftPillStyle(compact: true))
+                }
+            }
         }
     }
 
     /// Like the main window: the qualities are looked up by themselves a moment after the link is pasted.
     private func scheduleQualityCheck() {
         qualityCheckWork?.cancel()
-        guard ContentView.isCheckable(link) else { return }
+        guard ContentView.isCheckable(link), PlaylistLink.qualityLimits(for: link) == nil else { return }
         let work = DispatchWorkItem {
             guard ContentView.isCheckable(link), prober.availableHeights.isEmpty, !prober.isProbing else { return }
             prober.probeQuality(urlString: link)
@@ -712,12 +820,15 @@ private struct QueueAdder: View {
 
     private func add() {
         let url = link.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard ContentView.isPlausibleURLString(url) else { return }
+        guard ContentView.isCheckable(url) else { return }
+        playlistNeedsAccess = false
         let audioOnly = downloadMode == "audio"
         if let list = PlaylistLink.detect(url) {
-            PlaylistFlow.start(list, ytDlp: prober.ytDlpPath, audioOnly: audioOnly, stripAudio: videoNoAudio && !audioOnly,
+            PlaylistFlow.start(list, ytDlp: prober.ytDlpPath, maxHeight: prober.selectedHeight(qualityHeight, for: link),
+                               audioOnly: audioOnly, stripAudio: videoNoAudio && !audioOnly,
                                destination: URL(fileURLWithPath: destinationPath),
                                hooks: .init(status: { text, isError in if let text { show(text, isError: isError) } else { note = nil } },
+                                            safariBlocked: { if link.trimmingCharacters(in: .whitespacesAndNewlines) == url { playlistNeedsAccess = true } },
                                             single: { addSingle(url, audioOnly: audioOnly) },
                                             added: { link = "" }))
             return
@@ -727,7 +838,7 @@ private struct QueueAdder: View {
 
     private func addSingle(_ url: String, audioOnly: Bool) {
         // Before a check the picker only says «Максимально доступное» — honour that, like the main window.
-        let height = prober.availableHeights.isEmpty ? nil : (qualityHeight == 0 ? nil : qualityHeight)
+        let height = prober.selectedHeight(qualityHeight, for: link)
         let item = QueuedDownload(url: url, destination: URL(fileURLWithPath: destinationPath), maxHeight: height,
                                   audioOnly: audioOnly, stripAudio: videoNoAudio && !audioOnly,
                                   videoFormat: .current, audioFormat: .current,
@@ -768,7 +879,8 @@ struct QueueView: View {
             ThinLine().padding(.horizontal, 24)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
-                    if queue.busyCount == 0 && queue.items.isEmpty {
+                    if queue.restoreFailed { Text(tr("Не получилось восстановить очередь")).foregroundStyle(.red) }
+                    if queue.pendingCount == 0 && queue.busyCount == 0 {
                         Text(tr("Очередь пуста"))
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity)
@@ -848,7 +960,8 @@ struct QueueView: View {
                      image: item.image,
                      progress: item.succeeded ? 1 : nil,
                      statusIcon: item.succeeded ? "checkmark.circle.fill" : "xmark.circle",
-                     status: tr(item.note)) {
+                     status: item.issue?.text ?? retranslated(item.note) ?? tr(item.note),
+                     countries: item.issue?.countries ?? []) {
             if let file = item.fileURL {
                 if missingFile == item.id {
                     // Red on a light pill: readable on top of any cover picture.
@@ -865,6 +978,12 @@ struct QueueView: View {
                     }
                 }
             }
+            if item.needsFullDiskAccess {
+                CardButton(systemImage: "lock.shield", help: tr("Открыть настройки")) { DiskAccessSettings.open() }
+            }
+            if queue.canRetry(item) {
+                CardButton(title: tr("Повторить")) { queue.retry(item.id) }
+            }
             CardButton(systemImage: "xmark", help: tr("Убрать из списка")) { queue.removeFinished(item.id) }
         }
     }
@@ -878,7 +997,7 @@ private struct RunningCard: View {
     @ObservedObject private var queue = DownloadQueue.shared
 
     var body: some View {
-        if manager.isRunning || manager.isPaused {
+        if manager.isRunning || manager.isPaused || manager.needsFolder {
             let url = job?.item.url ?? UnfinishedDownload.saved?.url ?? ""
             let preview = job.flatMap { queue.previews[$0.item.id] }
             let savedName = UnfinishedDownload.saved.flatMap { $0.url == url ? $0.name : nil }
@@ -890,15 +1009,19 @@ private struct RunningCard: View {
                          progress: manager.progress,
                          creeping: manager.isRunning && !manager.isPaused,
                          startedAt: manager.isRunning && !manager.isPaused ? manager.downloadStartTime : nil,
-                         statusIcon: manager.isPaused ? "pause.circle" : "arrow.down.circle",
-                         status: manager.isPaused ? tr("Пауза: нажми «Продолжить»") : manager.statusLine) {
-                if manager.isPaused {
+                         statusIcon: manager.needsFolder ? "folder" : (manager.isPaused ? "pause.circle" : "arrow.down.circle"),
+                         status: manager.needsFolder ? DestinationPicker.recoveryMessage : (manager.isPaused ? tr("Пауза: нажми «Продолжить»") : manager.statusLine)) {
+                if manager.needsFolder {
+                    CardButton(title: DestinationPicker.recoveryButton) { DestinationPicker.recover(manager) }
+                } else if manager.isPaused {
                     CardButton(title: tr("Продолжить")) { manager.resume() }
                 } else if manager.pausable {
                     CardButton(title: tr("Пауза")) { manager.pause() }
                         .disabled(!manager.canPause)
                 }
-                CardButton(systemImage: "xmark", help: tr("Отменить")) { manager.cancel() }
+                if !manager.needsFolder {
+                    CardButton(systemImage: "xmark", help: tr("Отменить")) { manager.cancel() }
+                }
             }
             .onAppear { if let item = job?.item { queue.loadThumbnailIfNeeded(item) } }
         }
@@ -944,6 +1067,7 @@ private struct DownloadCard<Actions: View>: View {
     var startedAt: Date? = nil
     let statusIcon: String
     let status: String
+    var countries: [String] = []
     @ViewBuilder var actions: Actions
 
     /// Shown behind the text when the site gave no cover picture.
@@ -986,9 +1110,11 @@ private struct DownloadCard<Actions: View>: View {
                     SmoothBar(value: progress, creeping: creeping, height: 3, tint: .red,
                               track: Color.white.opacity(0.25), square: true)
                 }
-                HStack(spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Image(systemName: statusIcon)
-                    Text(status).lineLimit(1).monospacedDigit()
+                    DownloadIssueDetails(codes: countries) {
+                        Text(status).fixedSize(horizontal: false, vertical: true).monospacedDigit()
+                    }
                     Spacer(minLength: 0)
                     // The same «the app hasn't frozen» counter as under the bar of the main window.
                     if let startedAt {
@@ -1006,7 +1132,7 @@ private struct DownloadCard<Actions: View>: View {
                 .background(Color.black.opacity(0.35))
             }
         }
-        .frame(height: 104)
+        .frame(minHeight: 104)
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.white.opacity(0.12)))
     }
@@ -1054,7 +1180,7 @@ private struct AlreadyDownloadedView: View {
 
     var body: some View {
         DialogLayout(title: tr("Файл уже скачан"),
-                     message: tr("Ты уже скачивал это видео с такими же настройками. Файл лежит в папке."),
+                     message: tr("Такой файл уже есть. Показать его или скачать ещё раз?"),
                      width: 480,
                      extra: {
             Text(fileName)

@@ -112,7 +112,7 @@ enum SpeedLimit {
 }
 
 /// The part of a video to save instead of all of it (seconds from the start).
-struct ClipSection: Codable, Equatable {
+struct ClipSection: Codable, Hashable {
     var start: Double
     var end: Double
 
@@ -145,11 +145,40 @@ struct ClipSection: Codable, Equatable {
         let parts = cleaned.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
         guard parts.count <= 3 else { return nil }
         var total = 0.0
-        for part in parts {
-            guard let value = Double(part), value >= 0 else { return nil }
+        for (index, part) in parts.enumerated() {
+            let pattern = index == parts.count - 1 ? #"^[0-9]+(?:\.[0-9]+)?$"# : #"^[0-9]+$"#
+            guard part.range(of: pattern, options: .regularExpression) != nil,
+                  let value = Double(part), index == 0 || value < 60 else { return nil }
             total = total * 60 + value
+            guard total.isFinite, total < Double(Int.max / 1000) else { return nil }
         }
         return total
+    }
+}
+
+/// Identity for comparing downloads. Keep the original URL for playback and for yt-dlp.
+enum DownloadLink {
+    static func key(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = DownloadManager.normalizedURLString(trimmed)
+        guard DownloadManager.isYouTubeLink(url), let parts = URLComponents(string: url) else {
+            return trimmed.lowercased()
+        }
+        let path = parts.path.split(separator: "/")
+        let id: String?
+        if parts.host?.lowercased() == "youtu.be", path.count == 1 {
+            id = String(path[0])
+        } else if parts.path == "/watch" {
+            id = parts.queryItems?.first { $0.name == "v" }?.value
+        } else if path.count == 2, ["shorts", "embed", "live"].contains(String(path[0])) {
+            id = String(path[1])
+        } else {
+            id = nil
+        }
+        guard let id, id.utf8.count == 11, id.utf8.allSatisfy({
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
+        }) else { return trimmed }
+        return "https://www.youtube.com/watch?v=" + id
     }
 }
 

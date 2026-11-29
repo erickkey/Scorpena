@@ -97,7 +97,8 @@ final class ToolAutoUpdater {
         guard !running else { return }
         running = true
         queue.async { [self] in
-            let outcome = update(ytDlp: ytDlp, knownVersion: knownVersion) { stage in
+            // Pressed by hand: it is tried again even if this version was turned down earlier today.
+            let outcome = update(ytDlp: ytDlp, knownVersion: knownVersion, ignoreSkip: true) { stage in
                 DispatchQueue.main.async { onStage(stage) }
             }
             DispatchQueue.main.async {
@@ -140,7 +141,7 @@ final class ToolAutoUpdater {
     /// Starting a yt-dlp that macOS hasn't seen yet takes ~8 s once, so the
     /// installed version is passed in when it's already known and launches are
     /// kept to a minimum.
-    private func update(ytDlp: String, knownVersion: String?, force: Bool = false, stage: ((Stage) -> Void)? = nil) -> Outcome {
+    private func update(ytDlp: String, knownVersion: String?, force: Bool = false, ignoreSkip: Bool = false, stage: ((Stage) -> Void)? = nil) -> Outcome {
         let defaults = UserDefaults.standard
         let fm = FileManager.default
         stage?(.checking)
@@ -164,7 +165,7 @@ final class ToolAutoUpdater {
             log("up to date (installed \(current), latest stable \(latest))")
             return .upToDate(current)
         }
-        if !force, defaults.string(forKey: skippedVersionKey) == latest,
+        if !force, !ignoreSkip, defaults.string(forKey: skippedVersionKey) == latest,
            Date().timeIntervalSince1970 - defaults.double(forKey: skippedAtKey) < 24 * 3600 {
             log("skipping \(latest) for now: it failed the self-check earlier today")
             return .keptOld(current: current, rejected: latest)
@@ -188,9 +189,11 @@ final class ToolAutoUpdater {
             log("download failed")
             return .offline
         }
-        guard let sums = Self.fetchText(URL(string: base + "SHA2-256SUMS")!),
+        guard let sums = Self.fetchText(URL(string: base + "SHA2-256SUMS")!) else { return .offline }
+        guard
               let expected = Self.expectedHash(in: sums, file: "yt-dlp_macos.zip"),
-              let actual = Self.sha256(of: zip), expected == actual
+              let actual = Self.sha256(of: zip) else { return .failed }
+        guard expected == actual
         else {
             log("checksum of \(latest) did not match — not installing it")
             DiagnosticReporter.report(.ytDlpRolledBack,

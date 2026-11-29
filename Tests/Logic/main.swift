@@ -12,10 +12,24 @@ func check(_ ok: Bool, _ what: String) { print(ok ? "ok   " : "FAIL ", what); if
 // --- link hints (the same line under every link field)
 check(ContentView.linkHint("") == nil, "empty link: no hint")
 check(ContentView.linkHint("привет мир")?.text.contains("не ссылка") == true, "garbage: «не ссылка»")
-check(ContentView.linkHint("https://youtube.com/")?.text.contains("главная страница") == true, "homepage hint")
+check(ContentView.linkHint("https://youtube.com/")?.text.contains("конкретное видео или плейлист") == true, "homepage hint")
 check(ContentView.linkHint("https://www.youtube.com/watch?v=jNQXAC9IVRw")?.text.contains("списке") == true, "known site hint")
-check(ContentView.linkHint("https://tips.tips/000490838")?.text.contains("Необычный") == true, "unknown site hint")
+check(ContentView.linkHint("https://tips.tips/000490838")?.text.contains("Сайта нет в списке") == true, "unknown site hint")
 check(ContentView.isCheckable("https://www.youtube.com/watch?v=jNQXAC9IVRw"), "video link is checkable")
+let historySearch = HistoryItem(url: "https://example.invalid/clip42", title: "Café Москва", audioOnly: false, date: Date())
+check(historySearch.matchesSearch("CAFE") && historySearch.matchesSearch("МОСКВА"), "history finds a title regardless of accents or case")
+check(historySearch.matchesSearch("clip42") && !historySearch.matchesSearch("unrelated"), "history finds links and filters out nonmatches")
+
+let safariDenial = "ERROR: [Errno 1] Operation not permitted: Cookies.binarycookies"
+let safariArgs = ["--cookies-from-browser", "safari"]
+let chromeArgs = ["--cookies-from-browser", "chrome"]
+check(DownloadManager.safariCookiesBlocked(in: safariDenial, cookieArgs: safariArgs), "a denied Safari cookie read requests access")
+check(!DownloadManager.safariCookiesBlocked(in: safariDenial, cookieArgs: chromeArgs), "Chrome errors do not request Safari disk access")
+check(!DownloadManager.safariCookiesBlocked(in: safariDenial, cookieArgs: []), "public downloads do not request Safari disk access")
+check(!DownloadManager.safariCookiesBlocked(in: "Extracting cookies\nERROR: permission denied: downloads.mp4", cookieArgs: safariArgs),
+      "a denied write to the downloads folder is not a Safari permission failure")
+check(DownloadManager.browserCookiesFailed(in: "ERROR: could not copy Chrome cookie database", cookieArgs: chromeArgs),
+      "an unreadable Chrome cookie database allows another browser attempt")
 check(!ContentView.isCheckable("https://youtube.com/"), "homepage is not checkable")
 
 // --- sizes
@@ -68,6 +82,17 @@ check(m.statusLine == tr("Склеиваю видео и звук…"), "merge s
 check(monotonic, "bar never goes back (normal download)")
 check(m.progress >= 0.8 && m.progress < 1, "bar is near the end before finishing: \(m.progress)")
 
+// The bar includes preparation, while the byte counter describes the transfer alone.
+for percent in [0.0, 12.5, 25.0] {
+    let small = DownloadManager()
+    small.handle(line: "[download] Destination: small.mp4")
+    small.handle(line: "[download]  " + String(percent) + "% of  620.00KiB")
+    let bytes = Int64(620 * 1024 * percent / 100)
+    check(small.statusLine.contains(ContentView.progressAmounts(done: bytes, total: 634_880)),
+          "small file displays the transferred bytes at \(percent)%: \(small.statusLine)")
+    check(abs(small.progress - (0.08 + 0.72 * percent / 100)) < 0.0001, "bar still includes preparation")
+}
+
 // --- site that sends pieces and guesses the size: no total in the line
 let f = DownloadManager()
 f.handle(line: "[info] x: Downloading 1 format(s): hls-720")
@@ -109,6 +134,40 @@ let geoLog = "ERROR: [youtube] xnP7qKxwzjg: The uploader has not made this video
 check(DownloadManager.friendlyDownloadError(in: geoLog)?.contains("недоступно в твоей стране") == true, "geo block: «недоступно в твоей стране»")
 check(DownloadManager.friendlyDownloadError(in: "ERROR: Video unavailable")?.contains("недоступно в твоей стране") == false, "plain unavailable keeps its own message")
 check(DownloadManager.friendlyDownloadError(in: "[generic] URL could be a direct video link\n[download] 100% of 5MiB") == nil, "a direct video link that downloaded fine is no error")
+
+// Terminal site responses as returned by the downloader.
+let geo = DownloadIssue.classify(geoLog, link: "https://www.youtube.com/watch?v=example")
+check(geo?.countries == ["ES", "FR"], "a country button carries the complete list for this video")
+check(RegionAvailability.parse("This video is blocked in Germany, France.")?.contains("DE") == false
+      && RegionAvailability.parse("This video is blocked in Germany, France.")?.contains("US") == true, "a full block list is complemented")
+check(RegionAvailability.parse("This video is available in Congo, the Democratic Republic of the, France.") == ["CD", "FR"], "formal country names may contain commas")
+check(RegionAvailability.parse("This video is available in Germany, France, ...") == nil, "incomplete lists are never presented as complete")
+let sampleRegions = ["AD", "JP", "RU", "TR", "GB", "CA", "AF", "AU"]
+for language in AppLanguage.allCases {
+    let locale = Locale(identifier: language.localeIdentifier)
+    func name(_ code: String) -> String { locale.localizedString(forRegionCode: code) ?? code }
+    let remaining = ["AD", "AF"].map(name).sorted {
+        $0.compare($1, options: .caseInsensitive, range: nil, locale: locale) == .orderedAscending
+    }
+    let expected = ["GB", "RU", "CA", "TR", "JP", "AU"].map(name) + remaining
+    check(RegionAvailability.displayNames(for: sampleRegions, locale: locale) == expected,
+          "available VPN locations first, then local alphabetical order (\(language.rawValue))")
+}
+check(DownloadIssue.classify("ERROR: Video unavailable", link: "")?.countries.isEmpty == true, "no country guesses")
+check(DownloadIssue.classify("ERROR: [vimeo] Unable to download: HTTP Error 403", link: "https://vimeo.com/1")?.argument == "Vimeo", "a 403 names the origin site")
+check(DownloadManager.siteName("https://fakevimeo.com/1") == "fakevimeo.com", "lookalike domains keep their own name")
+check(DownloadIssue.classify("ERROR: [generic] HTTP Error 429: Too Many Requests", link: "")?.text.contains("подождать") == true, "429 asks to wait")
+check(DownloadIssue.classify("[generic] URL could be a direct video link\\nERROR: Postprocessing: No space left on device", link: "")?.text.contains("места на диске") == true, "a disk error takes precedence over media detection")
+check(DownloadIssue.classify("ERROR: timed out\\nERROR: Private video", link: "")?.text == "Это закрытое видео.", "the last failure supplies the reason")
+check(DownloadIssue.classify("ERROR: The uploader has not made this video available in your country", link: "")?.text.contains("VPN") == true, "general VPN advice when no list is known")
+check(DownloadIssue.liveIssue(in: "SCORPENA_LIVE|is_upcoming|1999999999", failed: false)?.date?.timeIntervalSince1970 == 1999999999, "start time comes from the site")
+check(DownloadIssue.liveIssue(in: "SCORPENA_LIVE|is_upcoming|NA", failed: false)?.date == nil && DownloadIssue.liveIssue(in: "SCORPENA_LIVE|is_upcoming|NA", failed: false) != nil, "upcoming stream without a timestamp")
+check(DownloadIssue.liveIssue(in: "SCORPENA_LIVE|is_live|NA", failed: false)?.text.contains("ещё идёт") == true, "ongoing stream")
+check(DownloadIssue.liveIssue(in: "SCORPENA_LIVE|post_live|NA", failed: true)?.text.contains("готовит запись") == true, "archive is being processed")
+check(DownloadIssue.liveIssue(in: "SCORPENA_LIVE|was_live|NA", failed: true) == nil, "published recordings are ordinary videos")
+check(ContentView.isCheckable("https://example.invalid/"), "unknown homepages can contain a video")
+check(!DownloadManager.isAuthWall("available only for viewers in france"), "country restrictions do not imply sign-in")
+check(ClipSection.parse("inf") == nil && ClipSection.parse("1:99") == nil, "invalid or infinite clip times are rejected")
 
 print(failures == 0 ? "ALL OK" : "FAILURES: \(failures)")
 exit(failures == 0 ? 0 : 1)

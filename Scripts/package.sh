@@ -33,6 +33,27 @@ echo "packaging: $APP"
 
 # ---- clean copy + ad-hoc sign -------------------------------------------------
 WORK="$(mktemp -d)"
+MOUNT="$WORK/mounted"
+STAGE="$WORK/stage"
+LEGACY_STAGE="$WORK/legacy"
+mounted=false
+
+detach_image() {
+    hdiutil detach "$MOUNT" >/dev/null 2>&1 || hdiutil detach "$MOUNT" -force >/dev/null
+}
+
+cleanup() {
+    if "$mounted" && ! detach_image; then
+        echo "Could not detach the packaging image at $MOUNT. Temporary files were kept." >&2
+        return 1
+    fi
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 cp -R "$APP" "$WORK/"
 APP="$WORK/$NAME.app"
 xattr -cr "$APP"
@@ -60,8 +81,8 @@ echo "→ $ZIP"
 
 # ---- dmg with styled window ----------------------------------------------
 DMG="$OUT/$NAME.dmg"
-TMP_DMG="$(mktemp -u).dmg"
-STAGE="$(mktemp -d)"
+TMP_DMG="$WORK/packaging.dmg"
+mkdir "$STAGE" "$MOUNT"
 
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
@@ -99,19 +120,21 @@ SIZE_KB=$(( $(du -sk "$STAGE" | cut -f1) + 40000 ))
 hdiutil create -srcfolder "$STAGE" -volname "$VOL" -fs HFS+ \
     -format UDRW -size "${SIZE_KB}k" "$TMP_DMG" >/dev/null
 
-hdiutil detach "/Volumes/$VOL" >/dev/null 2>&1 || true
-hdiutil attach "$TMP_DMG" -readwrite -noverify -noautoopen >/dev/null
+hdiutil attach "$TMP_DMG" -mountpoint "$MOUNT" -readwrite -noverify -noautoopen >/dev/null
+mounted=true
 sleep 1
 
-osascript >/dev/null 2>&1 <<EOF || echo "note: could not style the DMG window (approve 'Terminal → control Finder' and re-run for the arrow layout)"
-tell application "Finder"
-    tell disk "$VOL"
-        open
-        set current view of container window to icon view
-        set toolbar visible of container window to false
-        set statusbar visible of container window to false
-        set the bounds of container window to {200, 120, 840, 628}
-        set opts to the icon view options of container window
+osascript - "$MOUNT" "$NAME.app" >/dev/null 2>&1 <<'APPLESCRIPT' || echo "note: could not style the DMG window (approve 'Terminal → control Finder' and re-run for the arrow layout)"
+on run argv
+    set imageRoot to (POSIX file (item 1 of argv)) as alias
+    set appName to item 2 of argv
+    tell application "/System/Library/CoreServices/Finder.app"
+        set imageWindow to make new Finder window with properties {target:imageRoot}
+        set current view of imageWindow to icon view
+        set toolbar visible of imageWindow to false
+        set statusbar visible of imageWindow to false
+        set the bounds of imageWindow to {200, 120, 840, 628}
+        set opts to the icon view options of imageWindow
         set arrangement of opts to not arranged
         set icon size of opts to 96
         set text size of opts to 12
@@ -125,34 +148,32 @@ tell application "Finder"
         try
             set background picture of opts to file ".background:bg.png"
         end try
-        set position of item "$NAME.app" of container window to {150, 190}
-        set position of item "Applications" of container window to {490, 190}
+        set position of item appName of imageWindow to {150, 190}
+        set position of item "Applications" of imageWindow to {490, 190}
         try
-            set position of item "Открыть настройки.inetloc" of container window to {112, 372}
+            set position of item "Открыть настройки.inetloc" of imageWindow to {112, 372}
         end try
-        update without registering applications
+        update imageRoot without registering applications
         delay 1
-        close
+        close imageWindow
     end tell
-end tell
-EOF
+end run
+APPLESCRIPT
 
 sync
-hdiutil detach "/Volumes/$VOL" >/dev/null 2>&1 || hdiutil detach "/Volumes/$VOL" -force >/dev/null 2>&1 || true
+detach_image
+mounted=false
 
 rm -f "$DMG"
 hdiutil convert "$TMP_DMG" -format UDZO -imagekey zlib-level=9 -o "$DMG" >/dev/null
 echo "→ $DMG"
-
-rm -f "$TMP_DMG"
-rm -rf "$STAGE"
 
 # ---- legacy dmg for apps that are already installed ----------------------------
 # Versions up to 2.1 update themselves from releases/latest/download/VideoDownloader.dmg
 # and look for VideoDownloader.app inside it. Keep that asset (same app, old folder
 # name) next to Scorpena.dmg so they can still reach this version.
 if [ "$NAME" = "Scorpena" ]; then
-    LEGACY_STAGE="$(mktemp -d)"
+    mkdir "$LEGACY_STAGE"
     ditto "$APP" "$LEGACY_STAGE/VideoDownloader.app"
     codesign --verify --deep --strict "$LEGACY_STAGE/VideoDownloader.app" \
         || { echo "legacy copy: signature check FAILED"; exit 1; }
@@ -161,10 +182,7 @@ if [ "$NAME" = "Scorpena" ]; then
     hdiutil create -srcfolder "$LEGACY_STAGE" -volname "VideoDownloader" -fs HFS+ \
         -format UDZO -imagekey zlib-level=9 "$LEGACY_DMG" >/dev/null
     echo "→ $LEGACY_DMG   (for older versions' in-app update)"
-    rm -rf "$LEGACY_STAGE"
 fi
-
-rm -rf "$WORK"
 
 echo
 echo "Send $NAME.dmg (or .zip). First launch on another Mac:"

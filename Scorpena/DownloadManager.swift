@@ -11,13 +11,29 @@ final class DownloadManager: ObservableObject {
         case running
         case finished
         case cancelled
+        case awaitingFolder
         case paused                                      // stopped by the user, can be resumed
         case failed(String)
     }
 
+    struct PreparedFile: Codable {
+        let directory: String
+        let name: String
+        let conversionFailed: Bool
+
+        var url: URL? {
+            guard directory.hasPrefix("ready-"), UUID(uuidString: String(directory.dropFirst(6))) != nil,
+                  !name.isEmpty, name != ".", name != "..", !name.contains("/") else { return nil }
+            return DownloadManager.partialDir.appendingPathComponent(directory, isDirectory: true).appendingPathComponent(name)
+        }
+    }
+
+    private(set) var preparedFile: PreparedFile?
+    private var completionStatus = ""
+
     private enum Job {
         case download
-        case transcode                                   // ffmpeg → H.264
+        case transcode(reencode: Bool, resizing: Bool)
 
         var label: String {
             switch self {
@@ -119,7 +135,9 @@ final class DownloadManager: ObservableObject {
     private var transcodeDuration: Double?     // seconds, for progress
 
     // Auto cookie-fallback state for the current download request.
-    private var pendingURL = ""
+    private(set) var pendingURL = ""
+    private(set) var issue: DownloadIssue?
+    private var lastAuthReason = ""
     private var pendingMaxHeight: Int?
     private var pendingAudioOnly = false
     private var pendingStripAudio = false
@@ -163,6 +181,7 @@ final class DownloadManager: ObservableObject {
     private var currentCookieSource: CookieSource = .none
     private var downloadAttempt = 0
     private var sawSafariPermissionBlock = false
+    private var attemptLog = ""
 
     private let lastCookieKey = "lastCookieSource"
 
@@ -189,12 +208,11 @@ final class DownloadManager: ObservableObject {
     private func languageChanged() {
         switch phase {
         case .failed(let message):
-            if let again = retranslated(message) {
+            if let again = issue?.text ?? retranslated(message) {
                 phase = .failed(again)
                 statusLine = retranslated(statusLine) ?? statusLine
             } else {
-                phase = .idle
-                statusLine = ""
+                statusLine = retranslated(statusLine) ?? statusLine
             }
         case .cancelled:
             statusLine = retranslated(statusLine) ?? ""
@@ -203,6 +221,7 @@ final class DownloadManager: ObservableObject {
     }
 
     var isRunning: Bool { phase == .running }
+    var needsFolder: Bool { phase == .awaitingFolder }
     var isPaused: Bool { phase == .paused }
     /// Whether this download can be paused at all (a cut-out clip cannot).
     var pausable: Bool { pendingSection == nil }
@@ -313,14 +332,6 @@ final class DownloadManager: ObservableObject {
 
     // MARK: Quality probe
 
-    /// Clears a previous probe result (call when the URL changes).
-    /// Whether the app can read folders macOS keeps behind "Full Disk Access"
-    /// (Safari's data lives there) — needed to borrow browser cookies.
-    static var hasDiskAccess: Bool {
-        let safari = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Safari")
-        return (try? FileManager.default.contentsOfDirectory(atPath: safari.path)) != nil
-    }
-
     /// Which probe's answer is still wanted: a new link (or a new probe) makes the earlier one stale.
     private var probeToken = UUID()
 
@@ -342,11 +353,15 @@ final class DownloadManager: ObservableObject {
         }
     }
 
+    func selectedHeight(_ height: Int, for link: String) -> Int? {
+        (PlaylistLink.qualityLimits(for: link) ?? availableHeights).contains(height) && height > 0 ? height : nil
+    }
+
     /// Asks yt-dlp which resolutions this URL actually has, and publishes them.
     /// Users often paste/type a link with no scheme ("www.site.com/…" or
     /// bare "site.com/…", the way a browser's address bar accepts it) —
     /// yt-dlp needs an actual http(s) URL, so fill one in if it's missing.
-    private static func normalizedURLString(_ raw: String) -> String {
+    static func normalizedURLString(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return trimmed }
         let lower = trimmed.lowercased()
@@ -354,7 +369,7 @@ final class DownloadManager: ObservableObject {
         return "https://" + trimmed
     }
 
-    func probeQuality(urlString: String) {
+    func probeQuality(urlString: String, onPreview: ((ProgressivePreview?) -> Void)? = nil) {
         guard !isProbing else { return }
         let url = Self.normalizedURLString(urlString)
         guard !url.isEmpty, let ytDlp = ytDlpPath else { return }
@@ -364,23 +379,27 @@ final class DownloadManager: ObservableObject {
         }
 
         // Asked about a short while ago: the answer is already known.
-        if let known = ProbeCache.lookup(url) {
+        let known = ProbeCache.lookup(url)
+        if let known {
             probedTitle = known.title
             availableHeights = known.heights
             approxSizeByHeight = Dictionary(uniqueKeysWithValues: known.sizes.compactMap { pair in Int(pair.key).map { ($0, pair.value) } })
             approxAudioBytes = known.duration.map { Int64($0 * 40_000) }
             probedDuration = known.duration
-            return
+            // A playing URL can expire; only the quality information is cached.
+            if onPreview == nil { return }
         }
 
         isProbing = true
         let token = UUID()
         probeToken = token
-        probedTitle = nil
-        availableHeights = []
-        approxSizeByHeight = [:]
-        approxAudioBytes = nil
-        probedDuration = nil
+        if known == nil {
+            probedTitle = nil
+            availableHeights = []
+            approxSizeByHeight = [:]
+            approxAudioBytes = nil
+            probedDuration = nil
+        }
 
         // What the check finds lives in memory and shows only in the quality choice (its own spinner
         // says it is looking) — the status line is for the download.
@@ -391,9 +410,9 @@ final class DownloadManager: ObservableObject {
             UserDefaults.standard.string(forKey: lastCookieKey) ?? "")
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let outcome = ProbeOutcome()
+            let outcome = ProbeOutcome(wantsPreview: onPreview != nil)
             var result = Self.runProbe(ytDlp: ytDlp, url: url, cookieArgs: [], outcome: outcome)
-            if result == nil, let lastGood, case .browser = lastGood {
+            if result == nil, outcome.sawAuthWall, let lastGood, case .browser = lastGood {
                 result = Self.runProbe(ytDlp: ytDlp, url: url, cookieArgs: lastGood.ytDlpArgs, outcome: outcome)
             }
             DispatchQueue.main.async {
@@ -408,9 +427,8 @@ final class DownloadManager: ObservableObject {
                     self.approxAudioBytes = duration.map { Int64($0 * 40_000) }   // 320 kbps ≈ 40 KB/s
                     self.probedDuration = duration
                     ProbeCache.store(url, title: title, heights: heights, sizes: sizes, duration: duration)
-                } else if !self.isRunning {
-                    self.needsFullDiskAccess = outcome.sawAuthWall && !Self.hasDiskAccess
                 }
+                onPreview?(outcome.preview)
             }
         }
     }
@@ -434,7 +452,7 @@ final class DownloadManager: ObservableObject {
     /// Cookie choices to try, in order, when asking a site about a video
     /// without downloading it: none first, then the browser that worked last,
     /// then the ones the first-launch check found signed in.
-    static func metadataCookieArgs() -> [[String]] {
+    static func metadataCookieArgs(trySafari: Bool = false) -> [[String]] {
         var sets: [[String]] = [[]]
         func add(_ source: CookieSource) {
             guard case .browser = source, !sets.contains(source.ytDlpArgs) else { return }
@@ -444,6 +462,7 @@ final class DownloadManager: ObservableObject {
             add(good)
         }
         for browser in CookiePreflight.rankedBrowsers { add(.browser(browser)) }
+        if trySafari, installedCookieBrowsers().contains("safari") { add(.browser("safari")) }
         return sets
     }
 
@@ -454,7 +473,13 @@ final class DownloadManager: ObservableObject {
     }
 
     /// Whether a failed check was stopped by a sign-in wall (only then is disk access worth asking for).
-    private final class ProbeOutcome { var sawAuthWall = false }
+    private final class ProbeOutcome {
+        let wantsPreview: Bool
+        var sawAuthWall = false
+        var preview: ProgressivePreview?
+
+        init(wantsPreview: Bool) { self.wantsPreview = wantsPreview }
+    }
 
     private static func runProbe(ytDlp: String, url: String, cookieArgs: [String], outcome: ProbeOutcome? = nil)
         -> (title: String, heights: [Int], sizeByHeight: [Int: Int64], duration: Double?)? {
@@ -465,23 +490,35 @@ final class DownloadManager: ObservableObject {
         env["PATH"] = toolSearchPath(ytDlp: ytDlp)
         p.environment = env
         let out = Pipe()
-        let err = Pipe()
         p.standardOutput = out
+        // Drain both streams while the tool runs. A long stderr must not stall the quality check.
+        let err = Pipe()
         p.standardError = err
 
         guard (try? p.run()) != nil else { return nil }
+        let errors = DispatchGroup()
+        let errorData = ProbeErrors()
+        errors.enter()
+        DispatchQueue.global(qos: .utility).async {
+            errorData.data = err.fileHandleForReading.readDataToEndOfFile()
+            errors.leave()
+        }
         let data = out.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
+        errors.wait()
 
         guard p.terminationStatus == 0,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else {
-            let text = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?.lowercased() ?? ""
+            let text = String(data: errorData.data, encoding: .utf8)?.lowercased() ?? ""
             if isAuthWall(text) { outcome?.sawAuthWall = true }
             return nil
         }
 
         let title = (json["title"] as? String) ?? tr("видео")
+        if cookieArgs.isEmpty, let outcome, outcome.wantsPreview {
+            outcome.preview = ProgressivePreview.select(from: json, title: title)
+        }
         var heights = Set<Int>()
         var videoSizeByHeight: [Int: Int64] = [:]
         var bestAudioSize: Int64 = 0
@@ -508,6 +545,24 @@ final class DownloadManager: ObservableObject {
         }
         let duration = (json["duration"] as? NSNumber)?.doubleValue
         return (title, heights.sorted(by: >), sizeByHeight, duration)
+    }
+
+    private final class ProbeErrors { var data = Data() }
+
+    static func safariCookiesBlocked(in log: String, cookieArgs: [String]) -> Bool {
+        guard let flag = cookieArgs.firstIndex(of: "--cookies-from-browser"), flag + 1 < cookieArgs.count,
+              cookieArgs[flag + 1].split(separator: ":").first == "safari" else { return false }
+        return log.lowercased().split(whereSeparator: \.isNewline).contains { line in
+            line.contains("cookie") && (line.contains("operation not permitted") || line.contains("permission denied"))
+        }
+    }
+
+    static func browserCookiesFailed(in log: String, cookieArgs: [String]) -> Bool {
+        guard cookieArgs.contains("--cookies-from-browser") else { return false }
+        return log.lowercased().split(whereSeparator: \.isNewline).contains { line in
+            line.contains("cookie") && (line.contains("operation not permitted") || line.contains("permission denied")
+                || line.contains("could not find") || line.contains("could not copy") || line.contains("failed to load"))
+        }
     }
 
     private static func int64(_ any: Any?) -> Int64? {
@@ -570,9 +625,9 @@ final class DownloadManager: ObservableObject {
                 case .keptOld(let current, let rejected):
                     self.toolUpdateCheckStatus = trf("Новая версия %@ не прошла проверку, оставил %@.", rejected, current)
                 case .offline:
-                    self.toolUpdateCheckStatus = tr("Не удалось проверить обновления: нет связи с интернетом.")
+                    self.toolUpdateCheckStatus = tr("Не получилось проверить обновление")
                 case .failed:
-                    self.toolUpdateCheckStatus = tr("Не удалось проверить обновления.")
+                    self.toolUpdateCheckStatus = tr("Не получилось установить обновление загрузчика")
                 }
             }
         })
@@ -655,12 +710,18 @@ final class DownloadManager: ObservableObject {
                expectedBytes: Int64? = nil,
                section: ClipSection? = nil) {
 
-        guard !isRunning else { return }
+        guard !isRunning, !needsFolder else { return }
+        preparedFile = nil
+        issue = nil
+        lastDownloadedFile = nil
+        pendingURL = Self.normalizedURLString(urlString)
+        lastAuthReason = ""
+        needsFullDiskAccess = false
         if !silentRestart { self.expectedBytes = expectedBytes.map(Double.init) }
 
         let url = Self.normalizedURLString(urlString)
-        guard !url.isEmpty else {
-            phase = .failed(tr("Вставь ссылку на видео."))
+        guard ContentView.isCheckable(urlString) else {
+            phase = .failed(ContentView.linkHint(urlString)?.text ?? tr("Вставь ссылку на видео."))
             return
         }
         guard ytDlpPath != nil, ffmpegPath != nil else {
@@ -759,7 +820,7 @@ final class DownloadManager: ObservableObject {
             "--no-playlist",
             // A link to an ordinary file (an installer, an archive) comes back from yt-dlp as «unknown_video»:
             // stop before anything is downloaded.
-            "--break-match-filters", "ext != unknown_video",
+            "--break-match-filters", DownloadIssue.fileFilter,
             "--ffmpeg-location", ffmpegDir,
             // Pull DASH/HLS fragments in parallel — big speed-up for Vimeo etc.
             // (With a speed limit, one at a time: yt-dlp applies the limit to each
@@ -770,7 +831,7 @@ final class DownloadManager: ObservableObject {
             "--retries", "60", "--fragment-retries", "60",
             "--retry-sleep", "http:exp=1:20", "--retry-sleep", "fragment:exp=1:20",
             "--socket-timeout", "20",
-        ] + SpeedLimit.ytDlpArgs(kbit: pendingSpeedLimit) + Self.jsRuntimeArgs()
+        ] + DownloadIssue.liveArguments + SpeedLimit.ytDlpArgs(kbit: pendingSpeedLimit) + Self.jsRuntimeArgs()
             + (altYouTubeClient ? ["--extractor-args", "youtube:player_client=android_vr"] : [])
         // A part of the video only: yt-dlp cuts it (exact to the frame — the edges are re-encoded).
         var clipTag = ""
@@ -783,7 +844,7 @@ final class DownloadManager: ObservableObject {
             // «Название (Scorpena video downloader).mp3»
             arguments += outputArgs("%(title)s\(clipTag) (Scorpena video downloader).%(ext)s")
         } else {
-            let formatSpec: String
+            var formatSpec: String
             let sortSpec: String
             if pendingVideoFormat == .webm {
                 // WebM: take the site's own WebM streams (VP9/AV1 + Opus) when it has
@@ -791,14 +852,14 @@ final class DownloadManager: ObservableObject {
                 let hf = heightFilter
                 formatSpec = pendingStripAudio
                     ? "bv*[ext=webm]\(hf)/bv*\(hf)/b\(hf)"
-                    : "bv*[ext=webm]\(hf)+ba[ext=webm]/bv*\(hf)+ba/b\(hf)/bv*+ba/b"
+                    : "bv*[ext=webm]\(hf)+ba[ext=webm]/bv*\(hf)+ba/b\(hf)"
                 sortSpec = "res,vcodec:vp9,br"
             } else if pendingVideoFormat == .mkv {
                 // MKV holds anything: the best streams the site has, no H.264 preference.
                 let hf = heightFilter
                 formatSpec = pendingStripAudio
                     ? (pendingMaxHeight != nil ? "bv*\(hf)/b\(hf)" : "bv*/b")
-                    : (pendingMaxHeight != nil ? "bv*\(hf)+ba/b\(hf)/bv*+ba/b" : "bv*+ba/b")
+                    : (pendingMaxHeight != nil ? "bv*\(hf)+ba/b\(hf)" : "bv*+ba/b")
                 sortSpec = "res,br"
             } else if pendingStripAudio {
                 // Video only, no audio track at all.
@@ -809,13 +870,19 @@ final class DownloadManager: ObservableObject {
             } else if pendingMaxHeight != nil {
                 // Explicit height chosen → take the highest available at/below it,
                 // even if that means a VP9/AV1 pick that gets transcoded afterwards.
-                formatSpec = "bv*\(heightFilter)+ba/b\(heightFilter)/bv*+ba/b"
+                formatSpec = "bv*\(heightFilter)+ba/b\(heightFilter)"
                 sortSpec = "res,vcodec:h264,ext:mp4,br"
             } else {
                 // "Максимальное" → best ready-made H.264 (fast, no re-encode);
                 // only fall back to VP9/AV1 if the site has no H.264 at all.
                 formatSpec = "bv*[vcodec^=avc1]+ba/b[vcodec^=avc1]/bv*+ba/b"
                 sortSpec = "vcodec:h264,res,ext:mp4,br"
+            }
+            if let limit = pendingMaxHeight {
+                // Prefer a matching advertised format. Direct media links often omit dimensions.
+                let filter = "[height<=?\(limit)]"
+                if !pendingStripAudio { formatSpec += "/bv*\(filter)+ba/b\(filter)" }
+                formatSpec += "/bv*\(filter)"
             }
             arguments += ["-f", formatSpec, "-S", sortSpec]
             switch pendingVideoFormat {
@@ -838,8 +905,8 @@ final class DownloadManager: ObservableObject {
         // happens to use remembered cookies straight away.
         let startStatus = (downloadAttempt == 0)
             ? tr("Скачивание сейчас начнётся…")
-            : (altYouTubeClient ? tr("YouTube ограничил доступ, пробую другой способ…")
-                                : trf("Нужен вход, пробую %@…", source.describe))
+            : (altYouTubeClient ? tr("Пробую ещё раз…")
+                                : tr("Проверяю вход в браузере…"))
 
         run(executableURL: URL(fileURLWithPath: ytDlp),
             arguments: arguments,
@@ -888,6 +955,7 @@ final class DownloadManager: ObservableObject {
         if !silent { statusLine = startStatus }
         statusShownAt = .distantPast
         if resetLog { log = "" } else { log += "\n— \(startStatus) —\n" }
+        attemptLog = ""
         lineBuffer.removeAll(keepingCapacity: true)
         phase = .running
 
@@ -931,7 +999,10 @@ final class DownloadManager: ObservableObject {
         do {
             try process.run()
         } catch {
-            phase = .failed(trf("Не удалось запустить %@: %@", executableURL.lastPathComponent, error.localizedDescription))
+            let converter = job.label == "ffmpeg"
+            DiagnosticReporter.report(.toolBroken, details: executableURL.lastPathComponent + ": " + error.localizedDescription)
+            if converter, transcodeInput != nil { finalizeTranscode(ok: false) }
+            else { phase = .failed(converter ? tr("Не получилось запустить конвертер") : tr("Не получилось запустить загрузчик")) }
             self.process = nil
         }
     }
@@ -1048,13 +1119,14 @@ final class DownloadManager: ObservableObject {
             slowFragmentedSite = true
         }
 
-        if case .transcode = currentJob {
+        if case .transcode(let reencode, _) = currentJob {
             if let t = Self.parseFFmpegTime(line), let total = transcodeDuration, total > 0 {
                 transcodeFraction = min(t / total, 1)
                 progress = max(progress, 0.9 + 0.1 * transcodeFraction)
             }
-            // The technical steps after the download are one plain word to the user.
-            statusLine = transcodeFraction > 0.01 ? trf("Перекодирую видео… %d%%", Int(transcodeFraction * 100)) : tr("Перекодирую видео…")
+            if reencode {
+                statusLine = transcodeFraction > 0.01 ? trf("Перекодирую видео… %d%%", Int(transcodeFraction * 100)) : tr("Перекодирую видео…")
+            }
             return
         }
 
@@ -1072,7 +1144,8 @@ final class DownloadManager: ObservableObject {
         }
 
         if line.contains("Retrying") || line.contains("Got error") {
-            statusLine = tr("Нет связи, жду и продолжу сам…")
+            if let cause = DownloadIssue.classify(line, link: pendingURL) { statusLine = cause.text }
+            else { statusLine = tr("Повторяю попытку…") }
             return
         }
 
@@ -1114,8 +1187,12 @@ final class DownloadManager: ObservableObject {
             let total = knownTotalBytes
             let step: Double = total.map { max(100_000, min(5_000_000, ($0 / 20 / 100_000).rounded() * 100_000)) } ?? 5_000_000
             var done = finishedStreams + current
-            if let total { done = done >= total ? total : (done / step).rounded(.down) * step }
-            else { done = (done / step).rounded(.down) * step }
+            // Keep the first bytes visible, and show small files at their displayed precision.
+            if let total, done >= total {
+                done = total
+            } else if done >= step, (total ?? .infinity) >= 1_000_000 {
+                done = (done / step).rounded(.down) * step
+            }
             if done > 0 || total != nil {
                 if let total {
                     s += " · " + ContentView.progressAmounts(done: Int64(done), total: Int64(total))
@@ -1145,7 +1222,7 @@ final class DownloadManager: ObservableObject {
             rememberFileName(from: line)
             statusLine = pendingAudioOnly ? tr("Скачивание аудио…") : tr("Скачивание…")
         } else if line.lowercased().contains("error") {
-            statusLine = line.trimmingCharacters(in: .whitespaces)
+            return  // The technical reason is already in the log.
         }
     }
 
@@ -1166,6 +1243,8 @@ final class DownloadManager: ObservableObject {
 
     private func appendLog(_ line: String) {
         log += line + "\n"
+        attemptLog += line + "\n"
+        if attemptLog.count > 120_000 { attemptLog = String(attemptLog.suffix(90_000)) }
         if log.count > 120_000 {
             log = "… (начало журнала обрезано) …\n" + log.suffix(90_000)
         }
@@ -1271,6 +1350,12 @@ final class DownloadManager: ObservableObject {
             return
         }
 
+        if case .download = job, let live = DownloadIssue.liveIssue(in: attemptLog, failed: false) {
+            issue = live
+            statusLine = tr("Ошибка")
+            phase = .failed(live.text)
+            return
+        }
         if status == 0 {
             switch job {
             case .download:
@@ -1279,7 +1364,7 @@ final class DownloadManager: ObservableObject {
                 if pendingAudioOnly {
                     markVideoFinished(trf("Готово ✅ (%@)", pendingAudioFormat.resultName),
                                       file: newestDownloadedFile(extensions: pendingAudioFormat.fileExtensions))
-                } else if pendingVideoFormat.convertsToH264 {
+                } else if pendingMaxHeight != nil || pendingVideoFormat.convertsToH264 || pendingStripAudio {
                     checkCodecThenFinish()
                 } else {
                     markVideoFinished(tr("Готово ✅"), file: newestDownloadedFile(extensions: VideoFormat.fileExtensions))
@@ -1298,20 +1383,15 @@ final class DownloadManager: ObservableObject {
         }
 
         if case .download = job {
-            let l = log.lowercased()
-            let permissionBlocked = l.contains("operation not permitted") && l.contains("cookie")
-            if permissionBlocked, case .browser("safari") = currentCookieSource {
+            let l = attemptLog.lowercased()
+            let browserCookiesFailed = Self.browserCookiesFailed(in: l, cookieArgs: currentCookieSource.ytDlpArgs)
+            if Self.safariCookiesBlocked(in: l, cookieArgs: currentCookieSource.ytDlpArgs) {
                 sawSafariPermissionBlock = true
-                // Safari needs Full Disk Access — ask for that right away instead
-                // of silently burning through the other browsers first.
-                cookieQueue.removeAll()
-                needsFullDiskAccess = true
-                phase = .failed(Self.authWallMessage(fdaBlocked: true))
-                statusLine = tr("Нужен доступ к диску")
-                return
             }
 
-            let authWall = Self.isAuthWall(l) || permissionBlocked
+            let diagnosis = DownloadIssue.classify(attemptLog, link: pendingURL, canChangeQuality: pendingMaxHeight != nil && !pendingAudioOnly)
+            let authWall = Self.isAuthWall(l) || (browserCookiesFailed && !lastAuthReason.isEmpty)
+            if Self.isAuthWall(l) && !browserCookiesFailed { lastAuthReason = l }
 
             if authWall, !cookieQueue.isEmpty {
                 appendLog("note: \(currentCookieSource.describe) не подошло — пробую следующий способ")
@@ -1321,7 +1401,7 @@ final class DownloadManager: ObservableObject {
 
             // YouTube gave no files or its puzzle was not solved: that is how an old yt-dlp fails. Update it now (even if the
             // newest one failed the self-check earlier) and start the download over.
-            if (authWall || Self.isYouTubeNoFormats(l)), Self.isYouTubeLink(pendingURL), !triedRepairUpdate,
+            if (authWall || Self.isYouTubeNoFormats(l)), !sawSafariPermissionBlock, Self.isYouTubeLink(pendingURL), !triedRepairUpdate,
                let tool = ytDlpPath, ToolLocator.isBundled(tool) {
                 triedRepairUpdate = true
                 statusLine = tr("Обновляю внутренние инструменты…")
@@ -1342,7 +1422,7 @@ final class DownloadManager: ObservableObject {
             }
 
             // Every way with cookies has failed on YouTube's bot check: one more try through another client.
-            if authWall, !sawSafariPermissionBlock, !triedAltYouTubeClient, Self.isYouTubeLink(pendingURL) {
+            if authWall, !triedAltYouTubeClient, Self.isYouTubeLink(pendingURL) {
                 triedAltYouTubeClient = true
                 altYouTubeClient = true
                 cookieQueue = [.none]
@@ -1351,27 +1431,38 @@ final class DownloadManager: ObservableObject {
                 return
             }
 
-            if authWall {
-                if !sawSafariPermissionBlock {
-                    DiagnosticReporter.noteDownloadFailure(
-                        category: "требуется вход / проверка на бота",
-                        host: URL(string: pendingURL)?.host, log: log)
+            if authWall, let diagnosis, !Self.isBotCheck(l), !browserCookiesFailed {
+                issue = diagnosis
+                statusLine = tr("Ошибка")
+                phase = .failed(diagnosis.text)
+                return
+            }
+            if authWall && !lastAuthReason.isEmpty {
+                if sawSafariPermissionBlock && (Self.isExplicitSignIn(lastAuthReason) || Self.isBotCheck(lastAuthReason)) {
+                    needsFullDiskAccess = true
+                    phase = .failed(Self.authWallMessage(fdaBlocked: true))
+                    statusLine = tr("Нужен доступ к диску")
+                    return
                 }
-                needsFullDiskAccess = sawSafariPermissionBlock
+                DiagnosticReporter.noteDownloadFailure(
+                    category: "требуется вход / проверка на бота",
+                    host: URL(string: pendingURL)?.host, log: log)
                 let onYouTube = Self.isYouTubeLink(pendingURL)
+                let l = lastAuthReason
                 phase = .failed(onYouTube && Self.isYouTubeNoFormats(l) ? Self.siteRefusedMessage(pendingURL)
                                 : onYouTube && Self.isBotCheck(l) ? Self.youTubeBotMessage()
-                                : Self.authWallMessage(fdaBlocked: sawSafariPermissionBlock))
-                statusLine = tr("Нужен вход в аккаунт")
+                                : Self.authWallMessage(fdaBlocked: false, link: pendingURL))
+                statusLine = Self.isBotCheck(l) ? tr("Ошибка") : tr("Нужен вход в аккаунт")
                 return
             }
 
-            if let hint = Self.friendlyDownloadError(in: log) {
-                if let category = Self.breakageCategory(in: log) {
+            if let diagnosis {
+                issue = diagnosis
+                if let category = Self.breakageCategory(in: attemptLog) {
                     DiagnosticReporter.noteDownloadFailure(
                         category: category, host: URL(string: pendingURL)?.host, log: log)
                 }
-                phase = .failed(hint)
+                phase = .failed(diagnosis.text)
                 statusLine = tr("Ошибка")
                 return
             }
@@ -1382,9 +1473,9 @@ final class DownloadManager: ObservableObject {
                 category: "неизвестная ошибка", host: URL(string: pendingURL)?.host, log: log)
         }
         phase = .failed(isRestoredRun
-            ? tr("Не удалось продолжить загрузку. Проверь ссылку или добавь её заново.")
-            : (Self.siteGaveNoVideo(log.lowercased()) ? Self.siteRefusedMessage(pendingURL)
-               : tr("Что-то пошло не так. Попробуй ещё раз или сообщи об ошибке. А пока попробуй другую ссылку.")))
+            ? tr("Не получилось продолжить загрузку. Попробуй ещё раз.")
+            : (Self.siteGaveNoVideo(attemptLog.lowercased()) ? Self.siteRefusedMessage(pendingURL)
+               : tr("Не получилось скачать файл. Попробуй ещё раз.")))
         statusLine = tr("Ошибка")
     }
 
@@ -1416,16 +1507,16 @@ final class DownloadManager: ObservableObject {
     static func siteName(_ link: String) -> String {
         guard var host = URL(string: link)?.host?.lowercased() else { return tr("Сайт") }
         for prefix in ["www.", "m."] where host.hasPrefix(prefix) { host.removeFirst(prefix.count) }
-        if host == "youtu.be" || host.hasSuffix("youtube.com") { return "YouTube" }
-        if host.hasSuffix("vimeo.com") { return "Vimeo" }
-        if host.hasSuffix("vk.com") || host.hasSuffix("vk.ru") || host.hasSuffix("vkvideo.ru") { return "VK" }
-        if host.hasSuffix("instagram.com") { return "Instagram" }
-        if host.hasSuffix("tiktok.com") { return "TikTok" }
+        if host == "youtu.be" || (host == "youtube.com" || host.hasSuffix(".youtube.com")) { return "YouTube" }
+        if (host == "vimeo.com" || host.hasSuffix(".vimeo.com")) { return "Vimeo" }
+        if (host == "vk.com" || host.hasSuffix(".vk.com")) || (host == "vk.ru" || host.hasSuffix(".vk.ru")) || (host == "vkvideo.ru" || host.hasSuffix(".vkvideo.ru")) { return "VK" }
+        if (host == "instagram.com" || host.hasSuffix(".instagram.com")) { return "Instagram" }
+        if (host == "tiktok.com" || host.hasSuffix(".tiktok.com")) { return "TikTok" }
         return host
     }
 
     static func siteRefusedMessage(_ link: String) -> String {
-        trf("%@ не отдаёт это видео, а обойти это не получилось. Нажми «Сообщить об ошибке»: разработчик получит подробности и разберётся.", siteName(link))
+        tr("Не получилось скачать видео с этого сайта.")
     }
 
     /// The site answered, but with no video files in it (or yt-dlp could not read the page): not the user's to fix.
@@ -1435,30 +1526,33 @@ final class DownloadManager: ObservableObject {
     }
 
     static func youTubeBotMessage() -> String {
-        tr("Не удалось скачать видео с YouTube, он не открыл доступ к этому видео. Попробуй выключить VPN и повторить попытку.")
+        tr("YouTube запросил проверку и не дал скачать видео. Повтори скачивание позже или попробуй без VPN, если он включён.")
     }
 
     static func isAuthWall(_ l: String) -> Bool {
+        isBotCheck(l) || isExplicitSignIn(l)
+    }
+
+    static func isExplicitSignIn(_ l: String) -> Bool {
         // YouTube
-        (l.contains("confirm you") && l.contains("bot"))
-        || l.contains("login_required")
+        l.contains("login_required")
         || l.contains("sign in to confirm your age")
         || l.contains("this video may be inappropriate")
-        || l.contains("members-only") || l.contains("join this channel")
+
         || l.contains("account cookies are no longer valid")
         // VK and generic
-        || l.contains("access denied")
+
         || l.contains("only available for authorized")
-        || l.contains("available only for") || l.contains("only for friends")
+
         || l.contains("please log in") || l.contains("log in to")
-        || l.contains("removed from public access")
+
         // Vimeo
         || l.contains("only works when logged")
         || l.contains("provide account credentials")
         || l.contains("unable to fetch new oauth tokens")
     }
 
-    static func authWallMessage(fdaBlocked: Bool) -> String {
+    static func authWallMessage(fdaBlocked: Bool, link: String = "") -> String {
         if fdaBlocked {
             return tr("""
             Это видео требует входа в аккаунт. Чтобы взять cookies из браузера, приложению нужен \
@@ -1466,6 +1560,9 @@ final class DownloadManager: ObservableObject {
             Scorpena и включи «Полный доступ к диску» (если Scorpena там нет, добавь \
             её кнопкой «+»). Перезапусти приложение и повтори.
             """)
+        }
+        if siteName(link) != "Vimeo" {
+            return tr("Для скачивания требуется вход в аккаунт:\n\nСайт отдаёт это видео только при входе в аккаунт. Войди на сайт в браузере и повтори.")
         }
         return tr("""
         Для скачивания требуется вход в аккаунт:
@@ -1478,21 +1575,76 @@ final class DownloadManager: ObservableObject {
     // MARK: Auto-transcode to H.264
 
     /// Sets the finished state for a completed video and plays the chime.
-    private func markVideoFinished(_ status: String, file stagedFile: URL? = nil) {
-        let file = deliver(stagedFile)
+    private func markVideoFinished(_ status: String, file stagedFile: URL?, conversionFailed: Bool = false) {
+        guard let file = stagedFile, let staging = stagingDir, let destination = lastDestination,
+              file.deletingLastPathComponent().standardizedFileURL.path == staging.standardizedFileURL.path else {
+            phase = .failed(FileReveal.missingText(folder: false))
+            statusLine = tr("Ошибка")
+            return
+        }
+        preparedFile = PreparedFile(directory: staging.lastPathComponent, name: file.lastPathComponent,
+                                    conversionFailed: conversionFailed)
+        completionStatus = status
+        savePreparedFile(to: destination)
+    }
+
+    /// Restore only the finished file. No downloader or converter is involved.
+    func restorePreparedFile(_ prepared: PreparedFile, item: QueuedDownload) {
+        pendingURL = item.url
+        pendingMaxHeight = item.maxHeight
+        pendingAudioOnly = item.audioOnly
+        pendingStripAudio = item.stripAudio
+        pendingVideoFormat = item.videoFormat
+        pendingAudioFormat = item.audioFormat
+        pendingSection = item.section
+        lastDestination = item.destination
+        lastDownloadedFile = nil
+        downloadStartTime = nil
+        altYouTubeClient = false
+        needsFullDiskAccess = false
+        preparedFile = prepared
+        stagingDir = prepared.url?.deletingLastPathComponent()
+        completionStatus = tr("Готово ✅")
+        waitForFolderOrReportMissing()
+    }
+
+    private func waitForFolderOrReportMissing() {
+        if let url = preparedFile?.url, FileManager.default.fileExists(atPath: url.path) {
+            progress = 1
+            statusLine = ""
+            phase = .awaitingFolder
+        } else {
+            preparedFile = nil
+            statusLine = tr("Ошибка")
+            phase = .failed(FileReveal.missingText(folder: false))
+        }
+    }
+
+    func savePreparedFile(to folder: URL) {
+        guard let prepared = preparedFile, let source = prepared.url else {
+            waitForFolderOrReportMissing()
+            return
+        }
+        let file: URL
+        do {
+            file = try Self.deliver(source, to: folder)
+        } catch {
+            waitForFolderOrReportMissing()
+            return
+        }
+        preparedFile = nil
+        lastDestination = folder
+        lastDownloadedFile = file
+        let status = completionStatus
         progress = 1
-        phase = .finished
-        let size = file.flatMap { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize }.map { Int64($0) }
+        let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
         if let start = downloadStartTime {
             statusLine = "\(status) · \(Self.formatDuration(Date().timeIntervalSince(start)))"
         } else {
             statusLine = status
         }
         if let size { statusLine += " · " + ContentView.formatBytes(size) }
-        if altYouTubeClient { statusLine += " · " + tr("Качество снижено: YouTube ограничил доступ") }
         downloadStartTime = nil
-        lastDownloadedFile = file
-        DiagnosticReporter.noteDownloadSuccess()
         if recordsHistory {
             let key = QueuedDownload(url: pendingURL, destination: lastDestination ?? URL(fileURLWithPath: NSHomeDirectory()),
                                      maxHeight: pendingMaxHeight, audioOnly: pendingAudioOnly, stripAudio: pendingStripAudio,
@@ -1500,10 +1652,19 @@ final class DownloadManager: ObservableObject {
                                      section: pendingSection).settingsKey
             DownloadHistory.shared.record(url: pendingURL, audioOnly: pendingAudioOnly,
                                           ytDlp: ytDlpPath, cookieArgs: currentCookieSource.ytDlpArgs,
-                                          filePath: file?.path, settingsKey: key,
+                                          filePath: file.path, settingsKey: key,
                                           clipLength: pendingSection?.length, fileSize: size)
         }
-        playChime()
+        if prepared.conversionFailed {
+            let problem = DownloadIssue("Файл сохранён в исходном формате. Не получилось преобразовать видео в H.264.")
+            statusLine = tr("Скачано, но не в H.264")
+            issue = problem
+            phase = .failed(problem.text)
+            DiagnosticReporter.noteDownloadFailure(category: "конвертация H.264", host: nil, log: "")
+        } else {
+            phase = .finished
+            playChime()
+        }
     }
 
     private static func formatDuration(_ seconds: TimeInterval) -> String {
@@ -1529,43 +1690,42 @@ final class DownloadManager: ObservableObject {
         chimePlayer = player               // keep a strong ref while it plays
     }
 
-    /// After a successful download, probe the file. If the video isn't H.264
-    /// (yt-dlp fell back to VP9/AV1), transcode it — otherwise we're done.
+    /// A site can return a combined stream even when only video was requested.
     private func checkCodecThenFinish() {
         progress = max(progress, 0.9)
         statusLine = tr("Сохраняю файл…")
 
         let file = newestDownloadedFile(extensions: ["mp4", "mkv", "webm", "mov", "m4v"])
         guard let ffmpeg = ffmpegPath, let file else {
-            markVideoFinished(tr("Готово ✅"), file: file)
+            phase = .failed(file == nil ? FileReveal.missingText(folder: false) : tr("Не получилось запустить конвертер"))
+            statusLine = tr("Ошибка")
             return
         }
 
+        let staging = stagingDir
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let info = Self.probeVideo(at: file, ffmpeg: ffmpeg)
             DispatchQueue.main.async {
-                guard let self else { return }
-                let codec = (info.codec ?? "").lowercased()
-                if codec.isEmpty || codec == "h264" || codec == "avc1" {
-                    self.markVideoFinished(tr("Готово ✅"), file: file)
+                guard let self, self.isRunning, self.stagingDir == staging else { return }
+                let codec = info.codec?.lowercased()
+                let resizeLimit: Int? = self.pendingMaxHeight.flatMap { limit in
+                    if let height = info.height, height <= limit { return nil }
+                    return limit
+                }
+                let convertCodec = self.pendingVideoFormat.convertsToH264 && codec != nil && codec != "h264" && codec != "avc1"
+                let reencode = resizeLimit != nil || convertCodec
+                if reencode || (self.pendingStripAudio && info.hasAudio != false) {
+                    self.startTranscode(input: file, ffmpeg: ffmpeg, duration: info.duration, reencode: reencode, resizeLimit: resizeLimit)
                 } else {
-                    self.log += "note: видео в \(codec.uppercased()), перекодирую в H.264\n"
-                    self.startTranscode(input: file, duration: info.duration)
+                    self.markVideoFinished(tr("Готово ✅"), file: file)
                 }
             }
         }
     }
 
-    private func startTranscode(input: URL, duration: Double?) {
-        guard let ffmpeg = ffmpegPath else {
-            markVideoFinished(tr("Готово ✅ (кодек не H.264, ffmpeg недоступен)"), file: input)
-            return
-        }
-
-        let output = input.deletingPathExtension()
-            .appendingPathExtension("h264." + (input.pathExtension.isEmpty ? "mp4" : input.pathExtension))
-        try? FileManager.default.removeItem(at: output)
-
+    private func startTranscode(input: URL, ffmpeg: String, duration: Double?, reencode: Bool, resizeLimit: Int?) {
+        let output = input.deletingLastPathComponent()
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension(input.pathExtension)
         transcodeInput = input
         transcodeOutput = output
         transcodeDuration = duration
@@ -1574,49 +1734,57 @@ final class DownloadManager: ObservableObject {
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "\((ffmpeg as NSString).deletingLastPathComponent):/usr/bin:/bin"
 
+        var args = ["-y", "-hide_banner", "-loglevel", "info", "-i", input.path, "-map", "0:v:0"]
+        if let limit = resizeLimit {
+            args += ["-vf", "scale=-2:'max(2,trunc(min(ih,\(limit))/2)*2)'"]
+        }
+        if !reencode {
+            args += ["-c:v", "copy"]
+        } else if pendingVideoFormat == .webm {
+            args += ["-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0", "-cpu-used", "4"]
+        } else {
+            args += ["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p"]
+        }
+        if pendingStripAudio {
+            args += ["-an"]
+        } else {
+            args += ["-map", "0:a:0?"]
+            args += pendingVideoFormat.convertsToH264 ? ["-c:a", "aac", "-b:a", "192k"] : ["-c:a", "copy"]
+        }
+        if pendingVideoFormat.convertsToH264 { args += ["-movflags", "+faststart"] }
         run(executableURL: URL(fileURLWithPath: ffmpeg),
-            arguments: [
-                "-y", "-hide_banner", "-loglevel", "info",
-                "-i", input.path,
-                "-map", "0:v:0", "-map", "0:a:0?",
-                "-c:v", "libx264", "-preset", "medium", "-crf", "20",
-                "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "192k",
-                "-movflags", "+faststart",
-                output.path,
-            ],
+            arguments: args + [output.path],
             environment: env,
-            job: .transcode,
-            startStatus: tr("Перекодирую видео…"),
+            job: .transcode(reencode: reencode, resizing: resizeLimit != nil),
+            startStatus: reencode ? tr("Перекодирую видео…") : tr("Сохраняю файл…"),
             resetLog: false)
     }
 
     private func finalizeTranscode(ok: Bool) {
-        guard let input = transcodeInput, let output = transcodeOutput else {
-            phase = ok ? .finished : .failed(tr("Не удалось перекодировать."))
+        guard case .transcode(let reencode, let resizing) = currentJob, let input = transcodeInput, let output = transcodeOutput else {
+            phase = .failed(tr("Не получилось преобразовать видео"))
             return
         }
-        let fm = FileManager.default
-
-        if ok, fm.fileExists(atPath: output.path) {
-            do {
-                try fm.removeItem(at: input)
-                try fm.moveItem(at: output, to: input)
-                markVideoFinished(tr("Готово ✅ (перекодировано в H.264)"), file: input)
-            } catch {
-                try? fm.removeItem(at: output)
-                markVideoFinished(tr("Готово ✅ (H.264-копию сохранить не удалось, файл в исходном кодеке)"), file: input)
-            }
-        } else {
-            try? fm.removeItem(at: output)
-            _ = deliver(input)
-            phase = .failed(trf("Видео скачано (%@), но перекодировать в H.264 не удалось. Файл остался в исходном кодеке.", input.lastPathComponent))
-            statusLine = tr("Скачано, но не в H.264")
-        }
-
         transcodeInput = nil
         transcodeOutput = nil
         transcodeDuration = nil
+        let fm = FileManager.default
+        if ok, (try? fm.replaceItemAt(input, withItemAt: output)) != nil {
+            markVideoFinished(reencode && pendingVideoFormat.convertsToH264 ? tr("Готово ✅ (перекодировано в H.264)") : tr("Готово ✅"), file: input)
+            return
+        }
+        try? fm.removeItem(at: output)
+        if pendingStripAudio || resizing {
+            // The original would violate the requested height or audio settings.
+            try? fm.removeItem(at: input)
+            statusLine = tr("Ошибка")
+            let problem = DownloadIssue("Не получилось преобразовать видео")
+            issue = problem
+            phase = .failed(problem.text)
+            DiagnosticReporter.noteDownloadFailure(category: resizing ? "разрешение видео" : "видео без звука", host: nil, log: attemptLog)
+        } else {
+            markVideoFinished(tr("Скачано, но не в H.264"), file: input, conversionFailed: true)
+        }
     }
 
     /// Everything yt-dlp makes on the way (separate video and audio streams,
@@ -1636,35 +1804,21 @@ final class DownloadManager: ObservableObject {
         }
     }
 
-    /// Drops leftovers of downloads abandoned for two weeks.
-    static func cleanOldPartials() {
-        let fm = FileManager.default
-        let cutoff = Date().addingTimeInterval(-14 * 24 * 3600)
-        func sweep(_ dir: URL) {
-            guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
-            for item in items {
-                let date = (try? item.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? Date()
-                if date < cutoff { try? fm.removeItem(at: item) }
-            }
-        }
-        // Staging folders left empty by an interrupted download.
-        if let leftovers = try? fm.contentsOfDirectory(atPath: partialDir.path) {
-            for name in leftovers where name.hasPrefix("ready-") {
-                let dir = partialDir.appendingPathComponent(name)
-                if ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).isEmpty { try? fm.removeItem(at: dir) }
-            }
-        }
-        sweep(partialDir)
-        sweep(partialDir.appendingPathComponent("temp", isDirectory: true))
-    }
-
     /// Moves the finished file from the hidden staging folder into the chosen
     /// folder (never overwriting something already there) and returns where it is now.
-    private func deliver(_ file: URL?) -> URL? {
-        guard let file, let staging = stagingDir, let destination = lastDestination,
-              file.deletingLastPathComponent().standardizedFileURL == staging.standardizedFileURL else { return file }
+    private static func deliver(_ file: URL, to destination: URL) throws -> URL {
         let fm = FileManager.default
-        try? fm.createDirectory(at: destination, withIntermediateDirectories: true)
+        // Never recreate the name of an unplugged drive as a local directory in /Volumes.
+        let parts = destination.standardizedFileURL.pathComponents
+        if parts.count >= 3, parts[1] == "Volumes" {
+            let volume = "/" + parts[1] + "/" + parts[2]
+            guard fm.fileExists(atPath: volume) else { throw CocoaError(.fileNoSuchFile) }
+        }
+        // A later cleanup may discard everything inside Partial, so it cannot be a destination.
+        let folder = destination.resolvingSymlinksInPath().standardizedFileURL.path
+        let partial = partialDir.resolvingSymlinksInPath().standardizedFileURL.path
+        guard folder != partial, !folder.hasPrefix(partial + "/") else { throw CocoaError(.fileWriteNoPermission) }
+        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
         var target = destination.appendingPathComponent(file.lastPathComponent)
         var copyNumber = 2
         while fm.fileExists(atPath: target.path) {
@@ -1672,19 +1826,13 @@ final class DownloadManager: ObservableObject {
             target = destination.appendingPathComponent("\(name) (\(copyNumber))").appendingPathExtension(file.pathExtension)
             copyNumber += 1
         }
-        do {
-            try fm.moveItem(at: file, to: target)
-            try? fm.removeItem(at: staging)
-            stagingDir = nil
-            return target
-        } catch {
-            return file
-        }
+        try fm.moveItem(at: file, to: target)
+        return target
     }
 
     /// Newest matching file in the staging folder (yt-dlp just wrote it).
     private func newestDownloadedFile(extensions: Set<String>) -> URL? {
-        guard let dir = stagingDir ?? lastDestination else { return nil }
+        guard let dir = stagingDir else { return nil }
         let exts = Set(extensions.map { $0.lowercased() })
         let fm = FileManager.default
         guard let items = try? fm.contentsOfDirectory(
@@ -1695,10 +1843,6 @@ final class DownloadManager: ObservableObject {
 
         return items
             .filter { exts.contains($0.pathExtension.lowercased()) }
-            .filter {
-                let date = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-                return (date ?? .distantPast) > Date().addingTimeInterval(-600)
-            }
             .max { a, b in
                 let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
                 let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
@@ -1716,6 +1860,9 @@ final class DownloadManager: ObservableObject {
         pattern: #"Stream #\d+:\d+.*: Video: (\w+)"#
     )
 
+    private static let ffmpegSizeRegex = try! NSRegularExpression(pattern: #",\s*([1-9]\d*)x([1-9]\d*)(?=[\s,]|$)"#)
+    private static let ffmpegRotationRegex = try! NSRegularExpression(pattern: #"displaymatrix: rotation of ([-+\d.]+) degrees"#)
+
     private static func parseFFmpegTime(_ line: String) -> Double? {
         parseHMS(line, regex: ffmpegTimeRegex)
     }
@@ -1732,8 +1879,8 @@ final class DownloadManager: ObservableObject {
     }
 
     /// Runs `ffmpeg -i FILE` (which exits non-zero but prints stream info) and
-    /// pulls out the video codec and duration.
-    private static func probeVideo(at url: URL, ffmpeg: String) -> (codec: String?, duration: Double?) {
+    /// reads the first video stream, matching the stream mapped by the converter.
+    private static func probeVideo(at url: URL, ffmpeg: String) -> (codec: String?, duration: Double?, hasAudio: Bool?, height: Int?) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: ffmpeg)
         p.arguments = ["-hide_banner", "-i", url.path]
@@ -1741,62 +1888,48 @@ final class DownloadManager: ObservableObject {
         p.standardError = errPipe
         p.standardOutput = Pipe()
 
-        do { try p.run() } catch { return (nil, nil) }
+        do { try p.run() } catch { return (nil, nil, nil, nil) }
         let data = errPipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
 
-        guard let text = String(data: data, encoding: .utf8) else { return (nil, nil) }
+        guard let text = String(data: data, encoding: .utf8) else { return (nil, nil, nil, nil) }
 
         var codec: String?
         var duration: Double?
+        var width: Int?
+        var height: Int?
+        var firstVideo = false
         for line in text.split(separator: "\n").map(String.init) {
-            if codec == nil {
-                let r = NSRange(line.startIndex..., in: line)
-                if let m = ffmpegVideoRegex.firstMatch(in: line, range: r),
-                   let cR = Range(m.range(at: 1), in: line) {
-                    codec = String(line[cR])
+            let range = NSRange(line.startIndex..., in: line)
+            if line.trimmingCharacters(in: .whitespaces).hasPrefix("Stream #") {
+                firstVideo = codec == nil && line.contains(": Video:")
+                if firstVideo, let match = ffmpegVideoRegex.firstMatch(in: line, range: range),
+                   let value = Range(match.range(at: 1), in: line) {
+                    codec = String(line[value])
+                    if let size = ffmpegSizeRegex.firstMatch(in: line, range: range),
+                       let w = Range(size.range(at: 1), in: line), let h = Range(size.range(at: 2), in: line) {
+                        width = Int(line[w])
+                        height = Int(line[h])
+                    }
                 }
+            } else if firstVideo, let match = ffmpegRotationRegex.firstMatch(in: line, range: range),
+                      let value = Range(match.range(at: 1), in: line), let angle = Double(line[value]),
+                      abs(angle.truncatingRemainder(dividingBy: 180)) == 90 {
+                height = width
             }
             if duration == nil {
                 duration = parseHMS(line, regex: ffmpegDurationRegex)
             }
         }
-        return (codec, duration)
+        // An unreadable input also produces output on stderr. Only trust an empty audio
+        // list if ffmpeg actually identified the video stream.
+        let hasAudio = text.range(of: #"(?m)^\s*Stream #\d+:\d+.*: Audio:"#, options: .regularExpression) != nil
+        return (codec, duration, codec == nil ? nil : hasAudio, height)
     }
 
     /// Turns yt-dlp's other common failures into a one-line explanation.
     /// (The "needs login" family is handled separately in `finish`.)
     static func friendlyDownloadError(in log: String) -> String? {
-        let l = log.lowercased()
-
-        // Closed for the viewer's country (yt-dlp prints the list of countries where it is open, then advises a VPN).
-        if l.contains("available in your country") || l.contains("geo restriction") || l.contains("geo-restrict")
-            || l.contains("use a vpn or a proxy") {
-            return tr("Это видео недоступно в твоей стране. Включи VPN или поменяй в нём страну и попробуй ещё раз.")
-        }
-        if l.contains("video unavailable") || l.contains("this video is not available") {
-            return tr("Видео недоступно (удалено, приватное или заблокировано в твоём регионе).")
-        }
-        if l.contains("is not a valid url") || l.contains("unsupported url") {
-            return tr("Ссылка не распознана или сайт не поддерживается. Нужен прямой адрес страницы видео (YouTube, VK и т.д.).")
-        }
-        // A direct link to something that is not a video (an installer, an archive): yt-dlp downloads the whole
-        // file as «a direct video link», and then fails when it is turned into a video.
-        if l.contains("[generic]"), l.contains("could be a direct video link"),
-           l.contains("did not match filter") || l.contains("postprocessing") || l.contains("invalid data found") {
-            return tr("Здесь нет видео или аудио. Нужна другая ссылка.")
-        }
-        if l.contains("requested format is not available") {
-            return tr("Не нашёлся формат под выбранное качество. Попробуй «Максимальное».")
-        }
-        if l.contains("unable to download") && (l.contains("http error 403") || l.contains("403 forbidden")) {
-            return tr("YouTube отклонил загрузку (403). Открой «Дополнительно» → «Проверить сейчас», затем повтори. Или попробуй другую ссылку.")
-        }
-        if l.contains("unable to resolve host") || l.contains("could not resolve host") || l.contains("could not contact dns")
-            || l.contains("network is unreachable") || l.contains("connection refused")
-            || l.contains("nodename nor servname") || l.contains("internet connection appears to be offline") {
-            return tr("Не получилось связаться с сайтом. Если включён VPN, попробуй его выключить.")
-        }
-        return nil
+        DownloadIssue.classify(log, link: "")?.text
     }
 }

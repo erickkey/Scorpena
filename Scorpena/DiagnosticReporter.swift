@@ -19,49 +19,85 @@ enum DiagnosticReporter {
         case appUpdateFailed = "не удалось обновить приложение"
         case appUpdateRolledBack = "новая версия не запустилась, вернули прежнюю"
         case ytDlpRolledBack = "yt-dlp откатили после обновления"
+        case dataRead = "не удалось прочитать сохранённые данные"
         case crash = "приложение аварийно закрылось"
         case toolBroken = "встроенный инструмент не работает"
-        case repeatedFailures = "скачивание не удаётся несколько раз подряд"
+        case repeatedFailures = "ошибка скачивания"
     }
 
     private static let sentKey = "diagnosticReportSentAt"
     private static let idKey = "diagnosticInstallId"
     private static let crashCheckKey = "diagnosticLastCrashCheck"
-    private static let failuresKey = "diagnosticRecentFailures"
 
     // MARK: Sending
 
-    static func report(_ kind: Kind, details: String) {
-        guard enabled, allowedNow(kind) else { return }
-        DispatchQueue.global(qos: .utility).async {
-            let text = "⚠️ Автоотчёт: \(kind.rawValue)\n\(environmentLine())\n\n\(String(details.prefix(2800)))"
-            send(text)
+    private static let delivery = DispatchQueue(label: "Scorpena.diagnostics")
+    private static let pendingKey = "diagnosticPendingReports"
+    private static var sending = false
+    private static var retryScheduled = false
+
+    static func report(_ kind: Kind, details: String, cause: String? = nil) {
+        guard enabled, AppSupport.isReal else { return }
+        delivery.async {
+            guard enabled else { return }
+            let key = cause ?? kind.rawValue
+            let defaults = UserDefaults.standard
+            let now = Date().timeIntervalSince1970
+            let recent = (defaults.dictionary(forKey: sentKey) as? [String: Double] ?? [:]).filter { now - $0.value < 20 * 3600 }
+            defaults.set(recent, forKey: sentKey)
+            var pending = defaults.dictionary(forKey: pendingKey) as? [String: String] ?? [:]
+            if recent[key] == nil && pending[key] == nil {
+                pending[key] = "⚠️ Автоотчёт: \(kind.rawValue)\n\(environmentLine())\n\n\(String(details.prefix(2800)))"
+                defaults.set(pending, forKey: pendingKey)
+            }
+            deliverNext()
         }
     }
 
-    private static func allowedNow(_ kind: Kind) -> Bool {
-        let defaults = UserDefaults.standard
-        var sent = (defaults.dictionary(forKey: sentKey) as? [String: Double]) ?? [:]
-        let now = Date().timeIntervalSince1970
-        sent = sent.filter { now - $0.value < 24 * 3600 }
-        if let last = sent[kind.rawValue], now - last < 20 * 3600 { return false }
-        if sent.count >= 6 { return false }
-        sent[kind.rawValue] = now
-        defaults.set(sent, forKey: sentKey)
-        return true
+    static func resumeDelivery() {
+        guard AppSupport.isReal else { return }
+        delivery.async { deliverNext() }
     }
 
-    private static func send(_ text: String) {
-        guard let url = URL(string: "https://api.telegram.org/bot\(Secrets.telegramBotToken)/sendMessage") else { return }
+    private static func deliverNext() {
+        let defaults = UserDefaults.standard
+        guard enabled else { defaults.removeObject(forKey: pendingKey); return }
+        guard !sending, !retryScheduled,
+              let (key, text) = (defaults.dictionary(forKey: pendingKey) as? [String: String])?.first else { return }
+        sending = true
+        sendMessage(text) { ok in
+            delivery.async {
+                sending = false
+                if ok {
+                    var pending = defaults.dictionary(forKey: pendingKey) as? [String: String] ?? [:]
+                    pending.removeValue(forKey: key)
+                    defaults.set(pending, forKey: pendingKey)
+                    var recent = defaults.dictionary(forKey: sentKey) as? [String: Double] ?? [:]
+                    recent[key] = Date().timeIntervalSince1970
+                    defaults.set(recent, forKey: sentKey)
+                    deliverNext()
+                } else {
+                    retryScheduled = true
+                    delivery.asyncAfter(deadline: .now() + 60) { retryScheduled = false; deliverNext() }
+                }
+            }
+        }
+    }
+
+    static func sendMessage(_ text: String, completion: @escaping (Bool) -> Void) {
+        guard !Secrets.telegramBotToken.isEmpty, let url = URL(string: "https://api.telegram.org/bot\(Secrets.telegramBotToken)/sendMessage") else {
+            completion(false)
+            return
+        }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 20
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try? JSONSerialization.data(withJSONObject: [
-            "chat_id": Secrets.telegramChatID,
-            "text": text,
-        ])
-        URLSession.shared.dataTask(with: request).resume()
+        request.httpBody = try? JSONSerialization.data(withJSONObject: ["chat_id": Secrets.telegramChatID, "text": text])
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            let body = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            completion(error == nil && (response as? HTTPURLResponse)?.statusCode == 200 && body?["ok"] as? Bool == true)
+        }.resume()
     }
 
     private static var installID: String {
@@ -213,28 +249,10 @@ enum DiagnosticReporter {
         return RunResult(status: process.terminationStatus, killedBySignal: process.terminationReason == .uncaughtSignal)
     }
 
-    // MARK: Repeated download failures
-
-    /// Called for failures that look like breakage rather than user error
-    /// (login/bot wall, 403, format not found, unknown). Three in a row trigger
-    /// one report with the sites involved — never the links themselves.
     static func noteDownloadFailure(category: String, host: String?, log: String) {
-        let defaults = UserDefaults.standard
-        var recent = (defaults.array(forKey: failuresKey) as? [[String: String]]) ?? []
-        recent.append(["c": category, "h": host ?? "?", "e": lastErrorLine(in: log)])
-        if recent.count >= 3 {
-            defaults.removeObject(forKey: failuresKey)
-            let lines = recent.enumerated().map { index, item in
-                "\(index + 1). \(item["h"] ?? "?") — \(item["c"] ?? "?")\n   \(item["e"] ?? "")"
-            }
-            report(.repeatedFailures, details: "Три неудачи подряд:\n" + lines.joined(separator: "\n"))
-        } else {
-            defaults.set(recent, forKey: failuresKey)
-        }
-    }
-
-    static func noteDownloadSuccess() {
-        UserDefaults.standard.removeObject(forKey: failuresKey)
+        let reason = lastErrorLine(in: log)
+        let site = host ?? "?"
+        report(.repeatedFailures, details: "\(site) — \(category)\n\(reason)", cause: "\(site)|\(category)|\(reason)")
     }
 
     /// yt-dlp's last "ERROR:" line with the site/video-id prefix and any link removed.

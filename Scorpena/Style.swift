@@ -144,7 +144,7 @@ func makeDialogWindow<Content: View>(_ content: Content, closable: Bool = true) 
 }
 
 extension View {
-    /// A rounded content card.
+/// A rounded content card.
     func card(padding: CGFloat = 14) -> some View {
         self
             .padding(padding)
@@ -161,6 +161,14 @@ extension View {
             .padding(.vertical, 9)
             .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .textBackgroundColor)))
             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color(nsColor: .separatorColor)))
+    }
+}
+
+enum DiskAccessSettings {
+    static func open() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+            NSWorkspace.shared.open(url)
+        }
     }
 }
 
@@ -492,13 +500,34 @@ struct ThinLine: View {
 }
 
 
+enum DestinationPicker {
+    static var recoveryMessage: String { tr("Не получилось сохранить файл. Выбери другую папку.") }
+    static var recoveryButton: String { tr("Выбрать папку") }
+
+    static func choose(startingAt folder: URL? = nil) -> URL? {
+        let panel = NSOpenPanel()
+        panel.title = tr("Куда сохранять видео")
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = folder
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    static func recover(_ manager: DownloadManager) {
+        guard manager.needsFolder, let folder = choose(), manager.needsFolder else { return }
+        manager.savePreparedFile(to: folder)
+    }
+}
+
 /// «Показать файл» — one rule for every place that has such a button: the file is shown in Finder
 /// when it is there; when it is not (deleted, moved), nothing opens and the caller says «Файл не найден».
 /// (Asking Finder to select a file that is gone makes it open some folder instead — that was the bug.)
 enum FileReveal {
     /// The words for the button and for «it is gone» — a file or a whole playlist folder.
     static func buttonTitle(folder: Bool) -> String { folder ? tr("Показать папку") : tr("Показать файл") }
-    static func missingText(folder: Bool) -> String { folder ? tr("Плейлист не найден") : tr("Файл не найден") }
+    static func missingText(folder: Bool) -> String { folder ? tr("Папка плейлиста не найдена") : tr("Файл не найден") }
 
     @discardableResult
     static func show(_ url: URL?) -> Bool {

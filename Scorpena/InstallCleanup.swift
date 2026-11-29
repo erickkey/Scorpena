@@ -9,7 +9,11 @@ import SwiftUI
 enum InstallCleanup {
     private static let dismissedKey = "installCleanupDismissed"
 
-    private struct InstallImage { let imagePath: String; let mountPoint: String }
+    private struct InstallImage {
+        let imagePath: String
+        let device: String
+        let fileID: NSObject
+    }
     private struct OldCopy { let url: URL; let version: String }
 
     private static var dismissed: Set<String> {
@@ -34,19 +38,18 @@ enum InstallCleanup {
     // MARK: Disk image
 
     private static func findInstallImage() -> InstallImage? {
-        guard let output = run("/usr/bin/hdiutil", ["info", "-plist"]).output,
-              let plist = try? PropertyListSerialization.propertyList(from: output, format: nil) as? [String: Any],
-              let images = plist["images"] as? [[String: Any]] else { return nil }
+        guard let images = try? mountedImages() else { return nil }
         let ownID = Bundle.main.bundleIdentifier
         for image in images {
             guard let imagePath = image["image-path"] as? String, imagePath.lowercased().hasSuffix(".dmg"),
                   FileManager.default.fileExists(atPath: imagePath), !dismissed.contains(imagePath) else { continue }
             for entity in (image["system-entities"] as? [[String: Any]]) ?? [] {
-                guard let mount = entity["mount-point"] as? String else { continue }
-                for name in ["Scorpena.app", "VideoDownloader.app"] {
+                guard let mount = entity["mount-point"] as? String, let device = entity["dev-entry"] as? String else { continue }
+                for name in (try? FileManager.default.contentsOfDirectory(atPath: mount)) ?? [] where name.hasSuffix(".app") {
                     let info = NSDictionary(contentsOfFile: mount + "/" + name + "/Contents/Info.plist")
-                    if let id = info?["CFBundleIdentifier"] as? String, id == ownID {
-                        return InstallImage(imagePath: imagePath, mountPoint: mount)
+                    if let id = info?["CFBundleIdentifier"] as? String, id == ownID,
+                       let fileID = try? URL(fileURLWithPath: imagePath).resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier as? NSObject {
+                        return InstallImage(imagePath: imagePath, device: device, fileID: fileID)
                     }
                 }
             }
@@ -59,7 +62,7 @@ enum InstallCleanup {
         CleanupDialog.shared.ask(
             title: tr("Образ установки больше не нужен"),
             message: trf("Программа установлена. Извлечь образ «%@» и убрать файл в Корзину?", name),
-            keep: tr("Оставить"), accept: tr("Извлечь и убрать")
+            keep: tr("Оставить"), accept: tr("Извлечь и переместить в Корзину")
         ) { accepted in
             guard accepted else {
                 dismissed.insert(image.imagePath)
@@ -67,13 +70,47 @@ enum InstallCleanup {
                 return
             }
             DispatchQueue.global(qos: .utility).async {
-                // Only this image, by the place it is mounted at (never by a volume's name).
-                let detached = run("/usr/bin/hdiutil", ["detach", image.mountPoint]).status == 0
-                if detached {
-                    try? FileManager.default.trashItem(at: URL(fileURLWithPath: image.imagePath), resultingItemURL: nil)
+                do {
+                    let file = URL(fileURLWithPath: image.imagePath)
+                    try retry {
+                        guard let entry = try mountedImages().first(where: { $0["image-path"] as? String == image.imagePath }) else { return }
+                        let devices = (entry["system-entities"] as? [[String: Any]]) ?? []
+                        guard devices.contains(where: { $0["dev-entry"] as? String == image.device }) else { throw CocoaError(.fileReadUnknown) }
+                        let result = run("/usr/bin/hdiutil", ["detach", image.device])
+                        guard result.status == 0 else { throw toolError(result.output) }
+                    }
+                    try retry {
+                        guard try !mountedImages().contains(where: { $0["image-path"] as? String == image.imagePath }) else { throw toolError(nil) }
+                        let current = try file.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier as? NSObject
+                        guard current == image.fileID else { throw CocoaError(.fileReadUnknown) }
+                        try FileManager.default.trashItem(at: file, resultingItemURL: nil)
+                    }
+                } catch {
+                    DispatchQueue.main.async { NSApp.presentError(error) }
                 }
                 DispatchQueue.main.async { next() }
             }
+        }
+    }
+
+    private static func mountedImages() throws -> [[String: Any]] {
+        let result = run("/usr/bin/hdiutil", ["info", "-plist"])
+        guard result.status == 0, let data = result.output,
+              let info = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let images = info["images"] as? [[String: Any]] else { throw toolError(result.output) }
+        return images
+    }
+
+    private static func toolError(_ output: Data?) -> NSError {
+        let reason = output.flatMap { String(data: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY), userInfo: reason.flatMap { $0.isEmpty ? nil : [NSLocalizedDescriptionKey: $0] })
+    }
+
+    private static func retry(_ operation: () throws -> Void) throws {
+        for attempt in 0..<3 {
+            do { try operation(); return }
+            catch { if attempt == 2 { throw error } }
+            Thread.sleep(forTimeInterval: 0.5)
         }
     }
 
@@ -111,7 +148,10 @@ enum InstallCleanup {
                     message: trf("На этом Mac осталась прежняя версия %@ в папке «%@». Из-за неё иногда открывается старая версия. Убрать её в Корзину?", copy.version, folder),
                     keep: tr("Оставить"), accept: tr("В Корзину")
                 ) { accepted in
-                    if accepted { try? FileManager.default.trashItem(at: copy.url, resultingItemURL: nil) }
+                    if accepted {
+                        do { try FileManager.default.trashItem(at: copy.url, resultingItemURL: nil) }
+                        catch { NSApp.presentError(error) }
+                    }
                     else { dismissed.insert(copy.url.path) }
                 }
             }
@@ -126,7 +166,7 @@ enum InstallCleanup {
         process.arguments = arguments
         let out = Pipe()
         process.standardOutput = out
-        process.standardError = FileHandle.nullDevice
+        process.standardError = out
         guard (try? process.run()) != nil else { return (-1, nil) }
         let data = out.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()

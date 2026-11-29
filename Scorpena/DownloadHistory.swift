@@ -22,6 +22,11 @@ struct HistoryItem: Codable, Identifiable, Equatable {
     var fileSize: Int64? = nil
 
     var isPlaylist: Bool { playlistCount != nil }
+
+    func matchesSearch(_ query: String) -> Bool {
+        let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]
+        return query.isEmpty || title?.range(of: query, options: options) != nil || url.range(of: query, options: options) != nil
+    }
 }
 
 /// Finished downloads, kept across launches (a JSON file plus small JPEG
@@ -54,10 +59,11 @@ final class DownloadHistory: ObservableObject {
                 filePath: String? = nil, settingsKey: String? = nil, clipLength: Double? = nil, fileSize: Int64? = nil) {
         // Same link: the new entry replaces the old one, unless the old one is a different file
         // (another clip, another format) — that one stays.
+        let linkKey = DownloadLink.key(url)
         func isSame(_ old: HistoryItem) -> Bool {
-            old.url == url && !old.isPlaylist && (old.settingsKey == nil || settingsKey == nil || old.settingsKey == settingsKey)
+            !old.isPlaylist && DownloadLink.key(old.url) == linkKey && (old.settingsKey == nil || settingsKey == nil || old.settingsKey == settingsKey)
         }
-        let previous = items.first(where: isSame) ?? items.first { $0.url == url }
+        let previous = items.first(where: isSame) ?? items.first { !$0.isPlaylist && DownloadLink.key($0.url) == linkKey }
         items.removeAll(where: isSame)
         var item = HistoryItem(url: url,
                                title: previous?.title,
@@ -100,7 +106,7 @@ final class DownloadHistory: ObservableObject {
     /// their title in the folder the downloads go to (and then remembered).
     func fileURL(for item: HistoryItem) -> URL? {
         let fm = FileManager.default
-        if let path = item.filePath, fm.fileExists(atPath: path) { return URL(fileURLWithPath: path) }
+        if let path = item.filePath { return fm.fileExists(atPath: path) ? URL(fileURLWithPath: path) : nil }
         if item.isPlaylist { return nil }      // a playlist: only its remembered folder (above)
         guard let title = item.title else { return nil }
         func plain(_ text: String) -> String { text.lowercased().filter { $0.isLetter || $0.isNumber } }
@@ -109,7 +115,14 @@ final class DownloadHistory: ObservableObject {
         let folder = UserDefaults.standard.string(forKey: "destinationFolder")
             ?? fm.urls(for: .downloadsDirectory, in: .userDomainMask).first?.path ?? NSHomeDirectory()
         let names = (try? fm.contentsOfDirectory(atPath: folder)) ?? []
-        guard let name = names.first(where: { $0.contains("(Scorpena video downloader)") && plain($0).contains(wanted) }) else { return nil }
+        let matches = names.filter { name in
+            let stem = (name as NSString).deletingPathExtension
+            guard stem.hasSuffix("(Scorpena video downloader)") else { return false }
+            let title = String(stem.dropLast("(Scorpena video downloader)".count))
+                .replacingOccurrences(of: #"^\d+[xх×]\d+\s+"#, with: "", options: .regularExpression)
+            return plain(title) == wanted
+        }
+        guard matches.count == 1, let name = matches.first else { return nil }
         let url = URL(fileURLWithPath: folder).appendingPathComponent(name)
         if let index = items.firstIndex(where: { $0.id == item.id }) { items[index].filePath = url.path; save() }
         return url
@@ -117,9 +130,9 @@ final class DownloadHistory: ObservableObject {
 
     /// The file of an earlier download of this link with the same choices, if it is still there.
     func existingFile(url: String, settingsKey: String) -> URL? {
-        let wanted = url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let wanted = DownloadLink.key(url)
         for item in items where item.settingsKey == settingsKey
-            && item.url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == wanted {
+            && DownloadLink.key(item.url) == wanted {
             if let path = item.filePath, FileManager.default.fileExists(atPath: path) {
                 return URL(fileURLWithPath: path)
             }
@@ -168,8 +181,15 @@ final class DownloadHistory: ObservableObject {
 
     // MARK: Persistence
 
+    @Published private(set) var historyUnreadable = false
+
     private func load() {
-        guard let data = try? Data(contentsOf: storeURL) else { return }
+        let data: Data
+        do { data = try Data(contentsOf: storeURL) }
+        catch {
+            historyUnreadable = (error as NSError).code != NSFileReadNoSuchFileError
+            return
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         // One entry that cannot be read must not wipe all the others.
@@ -178,9 +198,13 @@ final class DownloadHistory: ObservableObject {
             init(from decoder: Decoder) throws { item = try? HistoryItem(from: decoder) }
         }
         guard let entries = try? decoder.decode([Lossy].self, from: data) else {
+            historyUnreadable = true
+            DiagnosticReporter.report(.dataRead, details: "История")
             // The file as a whole is unreadable: it is put aside (not written over with an empty list).
-            let aside = dir.appendingPathComponent("history-broken.json")
-            try? FileManager.default.removeItem(at: aside)
+            var aside = dir.appendingPathComponent("history-broken.json")
+            if FileManager.default.fileExists(atPath: aside.path) {
+                aside = dir.appendingPathComponent("history-broken-" + UUID().uuidString + ".json")
+            }
             try? FileManager.default.moveItem(at: storeURL, to: aside)
             return
         }
@@ -195,8 +219,12 @@ final class DownloadHistory: ObservableObject {
     private func save() {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
+        if historyUnreadable && (items.isEmpty || FileManager.default.fileExists(atPath: storeURL.path)) { return }
         guard let data = try? encoder.encode(items) else { return }
-        try? data.write(to: storeURL, options: .atomic)
+        do {
+            try data.write(to: storeURL, options: .atomic)
+            historyUnreadable = false
+        } catch { DiagnosticReporter.report(.dataRead, details: "Ошибка сохранения истории: " + String((error as NSError).code)) }
     }
 
     // MARK: Title + preview picture
@@ -325,11 +353,14 @@ struct HistoryView: View {
     @State private var hoveredDay: Date?
     @State private var missingItem: UUID?
     @State private var collapsedDays: Set<Date> = []
+    @State private var search = ""
+
+    private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     /// Entries grouped by day, newest day first.
     private var days: [(day: Date, items: [HistoryItem])] {
         let calendar = Calendar.current
-        let grouped = Dictionary(grouping: history.items) { calendar.startOfDay(for: $0.date) }
+        let grouped = Dictionary(grouping: history.items.filter { $0.matchesSearch(query) }) { calendar.startOfDay(for: $0.date) }
         return grouped.keys.sorted(by: >).map { day in
             (day, grouped[day]!.sorted { $0.date > $1.date })
         }
@@ -352,26 +383,43 @@ struct HistoryView: View {
     }
 
     var body: some View {
+        let visibleDays = days
         VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                WindowTitleRow(title: tr("История скачиваний"))
+                HStack(spacing: 7) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                    TextField(tr("Поиск"), text: $search)
+                        .disableAutocorrection(true)
+                }
+                .font(.callout)
+                .fieldStyle()
+                .frame(width: 156)
+            }
+            .padding(EdgeInsets(top: 22, leading: 24, bottom: 6, trailing: 24))
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 8) {
-                    WindowTitleRow(title: tr("История скачиваний"))
-                        .padding(.bottom, 6)
-                    if history.items.isEmpty {
-                        Text(tr("Пока нет скачиваний"))
+                    if visibleDays.isEmpty {
+                        Text(history.historyUnreadable && history.items.isEmpty ? tr("Не получилось загрузить историю") : (query.isEmpty ? tr("Пока нет скачиваний") : tr("Ничего не найдено")))
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity)
                             .padding(.top, 40)
                     } else {
-                        ForEach(Array(days.enumerated()), id: \.element.day) { index, group in
-                            dayHeader(group.day, count: group.items.count, isFirst: index == 0)
-                            if !collapsedDays.contains(group.day) {
+                        ForEach(Array(visibleDays.enumerated()), id: \.element.day) { index, group in
+                            if query.isEmpty {
+                                dayHeader(group.day, count: group.items.count, allDays: visibleDays.map(\.day), isFirst: index == 0)
+                            } else {
+                                Text(dayTitle(group.day)).font(.subheadline.weight(.semibold)).padding(.top, 10)
+                            }
+                            if !query.isEmpty || !collapsedDays.contains(group.day) {
                                 ForEach(group.items) { item in row(item) }
                             }
                         }
                     }
                 }
-                .padding(EdgeInsets(top: 22, leading: 24, bottom: 8, trailing: 24))
+                .padding(EdgeInsets(top: 0, leading: 24, bottom: 8, trailing: 24))
                 .background(AlwaysVisibleScroller())
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -408,7 +456,7 @@ struct HistoryView: View {
         }
     }
 
-    private func dayHeader(_ day: Date, count: Int, isFirst: Bool) -> some View {
+    private func dayHeader(_ day: Date, count: Int, allDays: [Date], isFirst: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
             Button {
@@ -427,9 +475,9 @@ struct HistoryView: View {
             }
             .buttonStyle(.plain)
                 if isFirst {
-                    let allCollapsed = collapsedDays.count >= days.count
+                    let allCollapsed = allDays.allSatisfy { collapsedDays.contains($0) }
                     Button(allCollapsed ? tr("Развернуть все") : tr("Свернуть все")) {
-                        collapsedDays = allCollapsed ? [] : Set(days.map(\.day))
+                        collapsedDays = allCollapsed ? [] : Set(allDays)
                     }
                     .buttonStyle(.plain)
                     .font(.caption)

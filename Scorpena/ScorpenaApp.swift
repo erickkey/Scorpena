@@ -8,8 +8,9 @@ struct ScorpenaApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
-                .frame(minWidth: 560, idealWidth: 640, minHeight: 280, idealHeight: 590)
+                .frame(minWidth: 560, minHeight: 280)
         }
+        .defaultSize(width: ContentView.preferredWindowSize.width, height: ContentView.preferredWindowSize.height)
         .windowResizability(.contentMinSize)
         .commands { AppMenuCommands() }
     }
@@ -88,6 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        DiagnosticReporter.resumeDelivery()
         // SwiftUI builds its menus a moment after launch, so the clean-up repeats a few times.
         // (Autofill, for instance, is added only once a text field gets focus.)
         // macOS fills Edit in when a menu is opened, so it is trimmed again right then.
@@ -184,6 +186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if UpdateChecker.quittingForUpdate { return .terminateNow }
         guard QuitWarningPanel.shared.needsWarning else { return .terminateNow }
         QuitWarningPanel.shared.ask { quit in
             NSApp.reply(toApplicationShouldTerminate: quit)

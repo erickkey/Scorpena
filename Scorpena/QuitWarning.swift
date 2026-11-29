@@ -44,8 +44,9 @@ private struct QuitWarningView: View {
     @ObservedObject private var languageSettings = LanguageSettings.shared
 
     var body: some View {
-        DialogLayout(title: tr("Идёт скачивание"),
-                     message: tr("Если закрыть программу сейчас, скачивание остановится. Оно продолжится, когда ты откроешь программу снова.")) {
+        let paused = DownloadQueue.shared.onlyPaused
+        DialogLayout(title: paused ? tr("Есть незавершённая загрузка") : tr("Идёт скачивание"),
+                     message: paused ? tr("Загрузка останется на паузе после запуска") : tr("Если закрыть программу сейчас, скачивание остановится. Оно продолжится, когда ты откроешь программу снова.")) {
             DialogButton(title: tr("Всё равно закрыть")) { onChoose(true) }
             DialogButton(title: tr("Остаться"), primary: true) { onChoose(false) }
         }

@@ -171,8 +171,8 @@ yt-dlp --newline --no-color --no-playlist --ffmpeg-location <dir> \
 | `DownloadHistory.swift` | история скачиваний |
 | `ToolLocator.swift` | поиск `yt-dlp` / `ffmpeg` внутри приложения |
 | `ToolAutoUpdater.swift` | безопасное обновление встроенного yt-dlp |
-| `AppInstaller.swift`, `UpdatePanel.swift` | обновление самого приложения |
-| `AppRenamer.swift` | переименование файла при переходе со старого названия |
+| `AppInstaller.swift`, `UpdatePanel.swift` | обновление приложения и применение имени из новой версии |
+| `DownloadIssue.swift` | сообщения об ошибках загрузки и список доступных стран |
 | `DiagnosticReporter.swift` | анонимные отчёты о сбоях |
 | `SupportedSites.swift` | список известных сайтов для подсказок |
 | `Localization.swift` | русский и английский тексты |

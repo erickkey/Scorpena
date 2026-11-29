@@ -70,7 +70,7 @@ enum AppInstaller {
         if (error as? CocoaError)?.code == .fileWriteOutOfSpace {
             return tr("Не хватает места на диске. Освободи около 1 ГБ и попробуй снова.")
         }
-        return trf("Что-то пошло не так: %@", error.localizedDescription)
+        return (error as NSError).domain == NSCocoaErrorDomain ? error.localizedDescription : ""
     }
 
     /// The update needs roughly the download plus an unpacked copy.
@@ -104,7 +104,7 @@ enum AppInstaller {
 
     // MARK: Unpack + verify (blocking — call off the main thread)
 
-    static func prepare(dmg: URL, currentVersion: String) throws -> URL {
+    static func prepare(dmg: URL, currentVersion: String) throws -> (file: URL, name: String) {
         let fm = FileManager.default
         let mount = updateDir.appendingPathComponent("mnt", isDirectory: true)
         try? fm.removeItem(at: mount)
@@ -118,14 +118,17 @@ enum AppInstaller {
             try? fm.removeItem(at: mount)
         }
 
-        let source = mount.appendingPathComponent("Scorpena.app")
-        guard fm.fileExists(atPath: source.path) else {
+        let candidates = try fm.contentsOfDirectory(at: mount, includingPropertiesForKeys: [.isSymbolicLinkKey], options: [.skipsHiddenFiles]).filter {
+            $0.pathExtension == "app" && (try? $0.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false
+                && Bundle(url: $0)?.bundleIdentifier == Bundle.main.bundleIdentifier
+        }
+        guard candidates.count == 1, let source = candidates.first else {
             throw Failure(message: unpackMessage)
         }
         try? fm.removeItem(at: stagingURL)
         guard run("/usr/bin/ditto", [source.path, stagingURL.path]) == 0 else {
             try? fm.removeItem(at: stagingURL)
-            throw Failure(message: unpackMessage)
+            throw Failure(message: tr("Не получилось скопировать обновление. Проверь свободное место и доступ к папке программы."))
         }
         do {
             try verify(stagingURL, newerThan: currentVersion)
@@ -133,7 +136,7 @@ enum AppInstaller {
             try? fm.removeItem(at: stagingURL)
             throw error
         }
-        return stagingURL
+        return (stagingURL, source.lastPathComponent)
     }
 
     private static func verify(_ app: URL, newerThan current: String) throws {
@@ -157,21 +160,23 @@ enum AppInstaller {
     /// Starts the helper that waits for this process to exit, swaps the app in
     /// place, relaunches it, and restores the old copy if the new one doesn't
     /// stay running. The caller must quit the app right after this returns.
-    static func launchInstaller(staged: URL) throws {
+    static func launchInstaller(staged: (file: URL, name: String)) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: updateDir, withIntermediateDirectories: true)
         let script = updateDir.appendingPathComponent("install.sh")
         try installScript.write(to: script, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
 
-        // 3.0 renamed the app: swap it in under the new name when that's free.
-        let renamed = currentAppURL.deletingLastPathComponent().appendingPathComponent("Scorpena.app")
-        let final = (currentAppURL.lastPathComponent != "Scorpena.app" && !fm.fileExists(atPath: renamed.path))
-            ? renamed : currentAppURL
+        let final = currentAppURL.deletingLastPathComponent().appendingPathComponent(staged.name)
+        let installedID = try currentAppURL.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier as? NSObject
+        let targetID = try? final.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier as? NSObject
+        guard !fm.fileExists(atPath: final.path) || (installedID != nil && installedID == targetID) else {
+            throw CocoaError(.fileWriteFileExists)
+        }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = [script.path, currentAppURL.path, staged.path, String(getpid()),
+        process.arguments = [script.path, currentAppURL.path, staged.file.path, String(getpid()),
                              supportDir.appendingPathComponent("app-update.log").path, final.path]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
@@ -192,7 +197,10 @@ enum AppInstaller {
     done
 
     OLD="${APP}.previous"
-    rm -rf "$OLD"
+    if [ -e "$OLD" ] || [ -L "$OLD" ]; then log "previous copy exists, keeping it"; open "$APP"; exit 1; fi
+    if { [ -e "$FINAL" ] || [ -L "$FINAL" ]; } && [ ! "$FINAL" -ef "$APP" ]; then
+        log "target name is occupied"; open "$APP"; exit 1
+    fi
     if ! mv "$APP" "$OLD"; then
         log "could not move the old app aside"; rm -rf "$NEW"; open "$APP"; exit 1
     fi
@@ -204,7 +212,7 @@ enum AppInstaller {
     open "$FINAL"
 
     sleep 10
-    if pgrep -f "$FINAL/Contents/MacOS/" >/dev/null; then
+    if ps -axo comm= | awk -v prefix="$FINAL/Contents/MacOS/" 'index($0, prefix) == 1 { found=1 } END { exit !found }'; then
         rm -rf "$OLD"
         log "new version is running, old copy removed"
     else
@@ -212,60 +220,6 @@ enum AppInstaller {
         rm -rf "$FINAL"
         mv "$OLD" "$APP"
         open "$APP"
-    fi
-    """
-
-    /// Renames the installed `VideoDownloader.app` to its new name: a helper
-    /// waits for this process to exit, renames the folder, relaunches, and
-    /// puts the old name back if the renamed app doesn't stay running.
-    static func launchRenamer(to newURL: URL) throws {
-        let fm = FileManager.default
-        try fm.createDirectory(at: updateDir, withIntermediateDirectories: true)
-        let script = updateDir.appendingPathComponent("rename.sh")
-        try renameScript.write(to: script, atomically: true, encoding: .utf8)
-        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = [script.path, currentAppURL.path, newURL.path, String(getpid()),
-                             supportDir.appendingPathComponent("app-update.log").path]
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-    }
-
-    /// Set while an older version's update helper is still checking that this
-    /// build stays running (it removes the `.previous` copy when satisfied).
-    static var olderHelperStillWatching: Bool {
-        FileManager.default.fileExists(atPath: currentAppURL.path + ".previous")
-    }
-
-    private static let renameScript = """
-    #!/bin/sh
-    OLD="$1"; NEW="$2"; PID="$3"; LOG="$4"
-    log() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "$LOG"; }
-
-    i=0
-    while kill -0 "$PID" 2>/dev/null; do
-        i=$((i+1))
-        if [ "$i" -gt 100 ]; then log "rename: app did not quit, giving up"; exit 1; fi
-        sleep 0.3
-    done
-
-    if ! mv "$OLD" "$NEW"; then
-        log "rename: could not rename, relaunching under the old name"; open "$OLD"; exit 1
-    fi
-    log "renamed to $NEW, launching"
-    open "$NEW"
-
-    sleep 8
-    if pgrep -f "$NEW/Contents/MacOS/" >/dev/null; then
-        log "renamed app is running"
-    else
-        log "renamed app did not stay running, restoring the old name"
-        mv "$NEW" "$OLD"
-        open "$OLD"
     fi
     """
 
@@ -312,7 +266,7 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate, @unc
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
         guard (downloadTask.response as? HTTPURLResponse)?.statusCode == 200 else {
-            let code = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+            guard let code = (downloadTask.response as? HTTPURLResponse)?.statusCode else { finish(.failure(URLError(.badServerResponse))); return }
             finish(.failure(AppInstaller.Failure(
                 message: trf("GitHub не отдал файл обновления (код %d). Попробуй позже или скачай вручную.", code))))
             return

@@ -14,7 +14,6 @@ struct ContentView: View {
     @State private var updateBarShift: CGFloat = 0
     @State private var showAccessHint = false
     @State private var playlistStatus: String?
-    @AppStorage("accessHintShown") private var accessHintShown = false
     @State private var launchSoundPlayer: AVAudioPlayer?
     @State private var shareAnchorView: NSView?
 
@@ -44,7 +43,8 @@ struct ContentView: View {
     @State private var clipboardChangeAtQueue = -1
     enum ErrorReportStatus: Equatable { case idle, sending, sent, failed }
     @State private var errorReportStatus: ErrorReportStatus = .idle
-    @State private var lastErrorReportNumber: Int?
+    @AppStorage("unsentDownloadReport") private var pendingReport: String?
+    @AppStorage("lastErrorReportNumber") private var lastErrorReportNumber: Int?
     @AppStorage("errorReportCounter") private var errorReportCounter = 0
     @State private var runStartTime: Date?
     @State private var batchStartTime: Date?
@@ -116,7 +116,6 @@ struct ContentView: View {
         urlIfPlausible(raw) != nil
     }
 
-    private var isPlausibleURL: Bool { Self.isPlausibleURLString(urlString) }
 
     /// The line under a link field — the same in every window that has one.
     static func linkHint(_ raw: String) -> (text: String, color: Color)? {
@@ -124,13 +123,13 @@ struct ContentView: View {
         guard let url = urlIfPlausible(raw) else {
             return (tr("Кажется, это не ссылка: проверь, что скопировалось"), .red)
         }
-        if isBareHomepage(url) { return (tr("Это главная страница сайта, а не ссылка на видео"), .red) }
+        if isBareHomepage(url) { return (tr("Вставь ссылку на конкретное видео или плейлист"), .red) }
         if SupportedSites.isKnown(host: url.host ?? "") { return (tr("Сайт есть в списке поддерживаемых ✅"), .green) }
-        return (tr("Необычный сайт: программа попробует, но результат не гарантирован"), .orange)
+        return (tr("Сайта нет в списке. Попробуем скачать видео"), .orange)
     }
 
     static func isBareHomepage(_ url: URL) -> Bool {
-        url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).isEmpty && (url.query?.isEmpty ?? true)
+        SupportedSites.isKnown(host: url.host ?? "") && url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).isEmpty && (url.query?.isEmpty ?? true)
     }
 
     /// True when the link is usable and not just a site's front page — worth looking up its qualities.
@@ -140,7 +139,7 @@ struct ContentView: View {
     }
 
     private var canDownload: Bool {
-        isPlausibleURL
+        Self.isCheckable(urlString)
         && updateChecker.installState == .idle
         && manager.toolsReady
     }
@@ -199,7 +198,7 @@ struct ContentView: View {
                 .accessibilityLabel(tr("История скачиваний"))
                 .buttonStyle(.plain)   // the icons keep one colour: no system highlight on hover
                 Button {
-                    TrimPanel.shared.show(manager: manager)
+                    TrimPanel.shared.show()
                 } label: {
                     ToolbarIcon(name: "scissors")
                 }
@@ -226,11 +225,13 @@ struct ContentView: View {
                 .buttonStyle(.plain)   // the icons keep one colour: no system highlight on hover
             }
         }
-        .background(WindowAccessor {
-            windowFitter.window = $0
+        .background(WindowAccessor { window in
+            guard windowFitter.window !== window else { return }
+            windowFitter.window = window
             // No full-screen / zoom button: this window is small by design.
-            $0.standardWindowButton(.zoomButton)?.isHidden = true
-            $0.collectionBehavior.insert(.fullScreenNone)
+            window.standardWindowButton(.zoomButton)?.isHidden = true
+            window.collectionBehavior.insert(.fullScreenNone)
+            applyInitialWindowSize(to: window)
         })
         .frame(minWidth: 560, maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear {
@@ -265,6 +266,9 @@ struct ContentView: View {
             updateChecker.check()
         }
         .onChange(of: manager.progress) { _ in updateDockProgress() }
+        .onChange(of: manager.phase) { phase in
+            if phase == .running && pendingReport == nil { errorReportStatus = .idle }
+        }
         .onChange(of: queue.batchDone) { _ in updateDockProgress() }
         .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
             if queue.batchActive { updateDockProgress() }
@@ -289,7 +293,7 @@ struct ContentView: View {
                     .foregroundStyle(Color(nsColor: .linkColor))   // the same blue as the links at the bottom
                 Spacer(minLength: 8)
                 Button(tr("Обновить")) {
-                    updateChecker.startUpdate(downloadInProgress: manager.isRunning)
+                    updateChecker.startUpdate()
                 }
                 .buttonStyle(SoftPillStyle(compact: true))
                 .disabled(updateChecker.installState != .idle)
@@ -328,6 +332,12 @@ struct ContentView: View {
             .frame(maxWidth: 560)
             progressSection
                 .frame(maxWidth: 560)
+            if let pendingReport, errorReportStatus != .sending {
+                HStack {
+                    Text(tr("Не удалось отправить отчёт")).font(.caption)
+                    Button(tr("Повторить")) { sendReport(pendingReport) }
+                }
+            }
             if manager.needsFullDiskAccess || showAccessHint { fullDiskAccessBanner }
             if !manager.toolsReady { missingToolsBanner }
             footer
@@ -360,7 +370,6 @@ struct ContentView: View {
     }
 
     private func runLaunchWindowSequenceNow() {
-        applyInitialWindowSizeIfNeeded()
         if let result = updateChecker.takeLaunchResult() {
             UpdatePanel.shared.show(result, onClosed: { continueLaunchWindowSequence() })
         } else {
@@ -369,15 +378,6 @@ struct ContentView: View {
     }
 
     private func continueLaunchWindowSequence() {
-        if AppRenamer.shouldShowNotice {
-            UpdatePanel.shared.showRenameNotice(canRename: AppRenamer.canRename,
-                                                onClosed: { continueAfterRenameNotice() })
-        } else {
-            continueAfterRenameNotice()
-        }
-    }
-
-    private func continueAfterRenameNotice() {
         if LanguagePickerPanel.shouldShowOnLaunch {
             LanguagePickerPanel.shared.show(onDismiss: { showWhatsNewIfNeeded() })
         } else {
@@ -388,15 +388,14 @@ struct ContentView: View {
     /// The user's preferred window shape. Resizing afterwards is completely
     /// free (no locked aspect ratio) — this only picks the size the window
     /// opens at.
-    private static let preferredWindowSize = NSSize(width: 640, height: 470)
+    static let preferredWindowSize = NSSize(width: 640, height: 470)
 
     /// Sizes the window once at launch to `preferredWindowSize`, scaled down
     /// to fit a smaller screen if needed. The aspect ratio always wins over
     /// the literal pixel size, so it never overflows a small display.
     /// Resizing afterwards is completely free and is never remembered
     /// across launches — every launch opens at the same size on purpose.
-    private func applyInitialWindowSizeIfNeeded() {
-        guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return }
+    private func applyInitialWindowSize(to window: NSWindow) {
         // Matches the fix already applied to every other window in the app
         // (InfoPanel, AdvancedSettingsPanel, etc.) — macOS silently persists
         // and later restores this window's frame on its own otherwise,
@@ -413,16 +412,8 @@ struct ContentView: View {
             }
         }
 
-        // `target` is a *content* size — it mirrors the `idealWidth`/
-        // `idealHeight` declared on ContentView's `.frame()` in
-        // ScorpenaApp.swift, which SwiftUI treats as content size,
-        // not the outer window frame. `setContentSize` maps that correctly;
-        // writing it straight into `window.frame.size` used to leave the
-        // content ~28pt (a title bar's height) short of its declared
-        // minHeight.
+        // Use the same content size as the SwiftUI scene, excluding the title bar.
         window.setContentSize(target)
-        window.centerExactlyOnScreen()
-        windowFitter.window = window
         windowFitter.setBase(contentHeight: window.contentLayoutRect.height)
     }
 
@@ -483,12 +474,15 @@ struct ContentView: View {
         }
         let alert = NSAlert()
         alert.messageText = tr("Скачивание не закончилось")
-        alert.informativeText = trf("Не докачано: %@. Продолжить с того места, где остановилось?", saved.displayName)
+        alert.informativeText = tr("Скачивание прервалось. Продолжить?")
         alert.addButton(withTitle: tr("Продолжить"))
         alert.addButton(withTitle: tr("Не нужно"))
         if alert.runModal() == .alertFirstButtonReturn {
             urlString = saved.url
-            manager.resume(saved)
+            queue.submit(QueuedDownload(url: saved.url, destination: URL(fileURLWithPath: saved.destination),
+                                        maxHeight: saved.maxHeight, audioOnly: saved.audioOnly, stripAudio: saved.stripAudio,
+                                        videoFormat: VideoFormat(rawValue: saved.videoFormat) ?? .mp4,
+                                        audioFormat: AudioFormat(rawValue: saved.audioFormat) ?? .mp3, section: saved.section))
         } else {
             UnfinishedDownload.clear()
         }
@@ -555,6 +549,9 @@ struct ContentView: View {
 
     /// Lines starting with «## » are section headings (Новое / Улучшения / Исправлено), the rest are bullets.
     static let changelog: [String: [String]] = [
+        "3.2.5": [
+            "**Крупные исправления** и небольшие улучшения.",
+        ],
         "3.2.4": [
             "**Исправления и улучшения:** устранение ошибок, повышение стабильности",
         ],
@@ -814,7 +811,7 @@ struct ContentView: View {
     /// (the wait is so that half-typed links aren't checked).
     private func scheduleQualityCheck() {
         qualityCheckWork?.cancel()
-        guard Self.isCheckable(urlString) else { return }
+        guard Self.isCheckable(urlString), PlaylistLink.qualityLimits(for: urlString) == nil else { return }
         let work = DispatchWorkItem {
             guard Self.isCheckable(urlString), manager.availableHeights.isEmpty, !manager.isProbing else { return }
             manager.probeQuality(urlString: urlString)
@@ -852,7 +849,16 @@ struct ContentView: View {
 
     @ViewBuilder
     private var progressSection: some View {
-        if queue.batchActive {
+        if let waiting = queue.running.first(where: { $0.manager.needsFolder }) {
+            VStack(alignment: .leading, spacing: 5) {
+                if queue.batchActive { batchProgressSection }
+                Text(DestinationPicker.recoveryMessage)
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button(DestinationPicker.recoveryButton) { DestinationPicker.recover(waiting.manager) }
+                    .buttonStyle(SoftPillStyle(compact: true))
+            }
+        } else if queue.batchActive {
             batchProgressSection
         } else {
             singleProgressSection
@@ -960,23 +966,25 @@ struct ContentView: View {
             }
 
             if case let .failed(message) = manager.phase {
-                Text(message)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
+                DownloadIssueDetails(codes: manager.issue?.countries ?? []) {
+                    Text(manager.issue?.text ?? message)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                .font(.caption)
                 HStack(spacing: 8) {
-                    Button {
-                        reportError(message)
-                    } label: {
-                        if errorReportStatus == .sending {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Text(tr("Сообщить об ошибке"))
+                    if pendingReport == nil || errorReportStatus == .sending {
+                        Button { reportError(message) } label: {
+                            if errorReportStatus == .sending {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text(tr("Сообщить об ошибке"))
+                            }
                         }
+                        .controlSize(.small)
+                        .disabled(errorReportStatus == .sending || errorReportStatus == .sent)
                     }
-                    .controlSize(.small)
-                    .disabled(errorReportStatus == .sending || errorReportStatus == .sent)
 
                     switch errorReportStatus {
                     case .idle, .sending:
@@ -986,9 +994,7 @@ struct ContentView: View {
                             .font(.caption2)
                             .foregroundStyle(.green)
                     case .failed:
-                        Text(tr("Не удалось отправить. Текст скопирован, отправь вручную в Telegram"))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        EmptyView()
                     }
                 }
             }
@@ -1004,11 +1010,7 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
-                Button(tr("Открыть настройки")) {
-                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-                        NSWorkspace.shared.open(url)
-                    }
-                }
+                Button(tr("Открыть настройки")) { DiskAccessSettings.open() }
             }
         }
         .padding(12)
@@ -1040,13 +1042,13 @@ struct ContentView: View {
     // MARK: Actions
 
     private func startDownload(audioOnly: Bool) {
-        errorReportStatus = .idle
-        if !accessHintShown && !DownloadManager.hasDiskAccess {
-            accessHintShown = true
-            showAccessHint = true
-        }
+        guard Self.isCheckable(urlString) else { return }
+        if pendingReport == nil { errorReportStatus = .idle }
+        showAccessHint = false
+        let link = urlString
         if let list = PlaylistLink.detect(urlString) {
-            PlaylistFlow.start(list, ytDlp: manager.ytDlpPath, audioOnly: audioOnly, stripAudio: videoNoAudio,
+            PlaylistFlow.start(list, ytDlp: manager.ytDlpPath, maxHeight: manager.selectedHeight(qualityHeight, for: urlString),
+                               audioOnly: audioOnly, stripAudio: videoNoAudio,
                                destination: destinationURL,
                                hooks: .init(status: { text, isError in
                                    playlistStatus = text
@@ -1057,7 +1059,7 @@ struct ContentView: View {
                                        }
                                    }
                                },
-                                            unreadable: { if !DownloadManager.hasDiskAccess { showAccessHint = true } },
+                                            safariBlocked: { if urlString == link { showAccessHint = true } },
                                             single: { submitCurrentLink(audioOnly: audioOnly) },
                                             added: {
                                    clipboardChangeAtQueue = NSPasteboard.general.changeCount
@@ -1071,7 +1073,7 @@ struct ContentView: View {
     private func submitCurrentLink(audioOnly: Bool) {
         // Before a probe, the UI only shows "Максимально доступное" — honor
         // that rather than a stale specific height picked in a past probe.
-        let effectiveMaxHeight = manager.availableHeights.isEmpty ? nil : (qualityHeight == 0 ? nil : qualityHeight)
+        let effectiveMaxHeight = manager.selectedHeight(qualityHeight, for: urlString)
         let item = QueuedDownload(
             url: urlString.trimmingCharacters(in: .whitespacesAndNewlines),
             destination: destinationURL,
@@ -1100,6 +1102,7 @@ struct ContentView: View {
     /// Sends a self-contained error report straight to the developer's
     /// Telegram via the Bot API — no Telegram needed on the sender's side.
     private func reportError(_ message: String) {
+        if let pendingReport { sendReport(pendingReport); return }
         errorReportCounter += 1
         let reportNumber = errorReportCounter
         lastErrorReportNumber = reportNumber
@@ -1111,49 +1114,30 @@ struct ContentView: View {
         let report = """
         Обращение №\(reportNumber) — Scorpena \(version), ошибка при скачивании
 
-        Ссылка: \(urlString)
+        Ссылка: \(manager.pendingURL)
         Сообщение: \(message)
 
         Журнал:
         \(logTail.isEmpty ? "(пусто)" : logTail)
         """
 
-        // Always copy it too — the fallback if the network send fails.
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(report, forType: .string)
+        pendingReport = report
+        sendReport(report)
+    }
 
+    private func sendReport(_ report: String) {
         errorReportStatus = .sending
-        guard let url = URL(string: "https://api.telegram.org/bot\(Secrets.telegramBotToken)/sendMessage") else {
-            errorReportStatus = .failed
-            return
-        }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try? JSONSerialization.data(withJSONObject: [
-            "chat_id": Secrets.telegramChatID,
-            "text": report,
-        ])
-
-        URLSession.shared.dataTask(with: request) { _, response, error in
-            let ok = error == nil && (response as? HTTPURLResponse)?.statusCode == 200
+        DiagnosticReporter.sendMessage(report) { ok in
             DispatchQueue.main.async {
+                guard pendingReport == report else { return }
                 errorReportStatus = ok ? .sent : .failed
+                if ok { pendingReport = nil }
             }
-        }.resume()
+        }
     }
 
     private func chooseFolder() {
-        let panel = NSOpenPanel()
-        panel.title = tr("Куда сохранять видео")
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.directoryURL = destinationURL
-        if panel.runModal() == .OK, let url = panel.url {
-            destinationPath = url.path
-        }
+        if let url = DestinationPicker.choose(startingAt: destinationURL) { destinationPath = url.path }
     }
 }
 
@@ -1208,7 +1192,7 @@ final class MainWindowFitter: ObservableObject {
 
     func fit(toContent needed: CGFloat, animated: Bool = true) {
         latestNeeded = needed
-        guard let window, baseHeight > 0, needed > 0, window.isVisible else { return }
+        guard let window, baseHeight > 0, needed > 0, !launchFitDone || window.isVisible else { return }
         let current = window.contentLayoutRect.height
         let chrome = window.frame.height - current
         let visibleHeight = (window.screen ?? NSScreen.main)?.visibleFrame.height
@@ -1224,6 +1208,7 @@ final class MainWindowFitter: ObservableObject {
             let target = clamped(needed)
             baseHeight = target
             if abs(target - current) > 1 { resize(window, to: target, chrome: chrome, animated: false) }
+            window.centerExactlyOnScreen()
             return
         }
 
@@ -1541,7 +1526,7 @@ struct AdvancedSettingsView: View {
                 Button(tr("Очистить сейчас")) {
                     cleanupNote = nil
                     Cleanup.cleanNow(queue: DownloadQueue.shared) { found in
-                        if !found { cleanupNote = tr("Чистить пока нечего.") }
+                        if !found { cleanupNote = DownloadQueue.shared.canRemovePartials ? tr("Чистить пока нечего.") : tr("Проверить недокачанные файлы можно после завершения загрузок") }
                     }
                 }
                 .buttonStyle(SoftPillStyle(compact: true))
@@ -1558,7 +1543,7 @@ struct AdvancedSettingsView: View {
             Text(tr("Обновления")).font(.callout.bold())
             if let updateChecker {
                 Text(tr("Обновление программы")).font(.subheadline.weight(.medium))
-                AppUpdateBlock(checker: updateChecker, manager: manager)
+                AppUpdateBlock(checker: updateChecker)
                 Divider()
             }
             Text(tr("Обновление внутренних инструментов")).font(.subheadline.weight(.medium))
@@ -1606,6 +1591,7 @@ struct AdvancedSettingsView: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(tr("Отчёты о сбоях")).font(.callout.bold())
             switchRow(tr("Отправлять разработчику анонимные отчёты о сбоях"), isOn: $sendDiagnostics)
+                .onChange(of: sendDiagnostics) { _ in DiagnosticReporter.resumeDelivery() }
             Text(tr("Анонимно, без ссылок и личных данных."))
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -2055,11 +2041,13 @@ struct FeedbackView: View {
 
     /// Resets every time this opens — name/contact are worth remembering
     /// between messages, the message itself isn't.
-    @State private var message = ""
+    @AppStorage("feedbackDraft") private var message = ""
     @AppStorage("feedbackName") private var name = ""
     @AppStorage("feedbackContact") private var contact = ""
     @AppStorage("lastFeedbackSendTime") private var lastSendTime: Double = 0
     @State private var cooldownNotice: String?
+    @State private var cooldownUntil: Date?
+    @State private var sendingFeedback = false
     @State private var sentNotice = false
     @ObservedObject private var languageSettings = LanguageSettings.shared
 
@@ -2102,7 +2090,12 @@ struct FeedbackView: View {
             // The notices have their own place above the button, always there: they can never end up
             // below the edge of the window.
             Group {
-                if let cooldownNotice {
+                if let deadline = cooldownUntil, deadline > Date() {
+                    TimelineView(.periodic(from: .now, by: 1)) { tick in
+                        let left = Int(ceil(deadline.timeIntervalSince(tick.date)))
+                        if left > 0 { Text(trf("Подожди ещё %d с перед следующим сообщением.", left)).foregroundStyle(.secondary) }
+                    }
+                } else if let cooldownNotice {
                     Text(cooldownNotice).foregroundStyle(.secondary)
                 } else if sentNotice {
                     Text(tr("Обращение отправлено")).foregroundStyle(.green)
@@ -2118,7 +2111,7 @@ struct FeedbackView: View {
             Button(tr("Отправить")) { send() }
                 .buttonStyle(PrimaryPillStyle())
                 .keyboardShortcut(.defaultAction)
-                .disabled(message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(sendingFeedback || message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .padding(.bottom, 16)
         }
         .frame(width: 480, height: 400)
@@ -2127,16 +2120,16 @@ struct FeedbackView: View {
 
     private func send() {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard !sendingFeedback, !text.isEmpty else { return }
 
         let elapsed = Date().timeIntervalSince1970 - lastSendTime
         guard elapsed >= Self.cooldown else {
-            let remaining = Int((Self.cooldown - elapsed).rounded(.up))
-            cooldownNotice = trf("Подожди ещё %d с перед следующим сообщением.", remaining)
+            cooldownUntil = Date(timeIntervalSince1970: lastSendTime + Self.cooldown)
             return
         }
         cooldownNotice = nil
 
+        cooldownUntil = nil
         let nameLine = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let contactLine = contact.trimmingCharacters(in: .whitespacesAndNewlines)
         var infoLines: [String] = []
@@ -2145,24 +2138,22 @@ struct FeedbackView: View {
         let header = infoLines.isEmpty ? "Обратная связь:" : "Обратная связь (\(infoLines.joined(separator: ", "))):"
         let fullText = "\(header)\n\n\(text)"
 
-        message = ""
-        lastSendTime = Date().timeIntervalSince1970
-
-        if let url = URL(string: "https://api.telegram.org/bot\(Secrets.telegramBotToken)/sendMessage") {
-            var request = URLRequest(url: url)
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try? JSONSerialization.data(withJSONObject: [
-                "chat_id": Secrets.telegramChatID,
-                "text": fullText,
-            ])
-            URLSession.shared.dataTask(with: request).resume()
-        }
-
-        sentNotice = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-            sentNotice = false
-            onClose()
+        sendingFeedback = true
+        DiagnosticReporter.sendMessage(fullText) { ok in
+            DispatchQueue.main.async {
+                sendingFeedback = false
+                guard ok else {
+                    cooldownNotice = tr("Не удалось отправить сообщение. Попробуй ещё раз.")
+                    return
+                }
+                lastSendTime = Date().timeIntervalSince1970
+                if message.trimmingCharacters(in: .whitespacesAndNewlines) == text { message = "" }
+                sentNotice = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    sentNotice = false
+                    if message.isEmpty { onClose() }
+                }
+            }
         }
     }
 }
@@ -2239,6 +2230,7 @@ final class UpdateChecker: ObservableObject {
         return launchResult
     }
 
+    private(set) static var quittingForUpdate = false
     private static let pendingUpdateKey = "pendingAppUpdateVersion"
 
     init() {
@@ -2295,14 +2287,14 @@ final class UpdateChecker: ObservableObject {
     /// then downloads the new version and swaps the app in place — see
     /// AppInstaller. Falls back to opening the download page whenever the app
     /// can't replace itself.
-    func startUpdate(downloadInProgress: Bool) {
+    func startUpdate() {
         guard installState == .idle, let version = latestVersion else { return }
         if AppInstaller.cannotReplaceSelfReason() != nil {
             openDownload()
             return
         }
         let panel = UpdatePanel.shared
-        if downloadInProgress {
+        if DownloadQueue.shared.hasRunningDownloads {
             panel.show(.downloadRunning)
             return
         }
@@ -2313,6 +2305,10 @@ final class UpdateChecker: ObservableObject {
     private func beginInstall(version: String) {
         guard installState == .idle else { return }
         let panel = UpdatePanel.shared
+        guard !DownloadQueue.shared.hasRunningDownloads else {
+            panel.show(.downloadRunning)
+            return
+        }
         let currentVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0"
 
         installState = .installing
@@ -2329,12 +2325,18 @@ final class UpdateChecker: ObservableObject {
                 let staged = try await Task.detached(priority: .userInitiated) {
                     try AppInstaller.prepare(dmg: dmg, currentVersion: currentVersion)
                 }.value
+                guard !DownloadQueue.shared.hasRunningDownloads else {
+                    installState = .idle
+                    panel.show(.downloadRunning)
+                    return
+                }
+                try DownloadQueue.shared.persistQueue()
                 panel.update(.installing)
-                let stagedVersion = Bundle(url: staged)?.infoDictionary?["CFBundleShortVersionString"] as? String
+                let stagedVersion = Bundle(url: staged.file)?.infoDictionary?["CFBundleShortVersionString"] as? String
                 UserDefaults.standard.set(stagedVersion ?? version, forKey: Self.pendingUpdateKey)
                 UserDefaults.standard.synchronize()
                 try AppInstaller.launchInstaller(staged: staged)
-                try? await Task.sleep(nanoseconds: 600_000_000)   // let the "installing" step be seen
+                Self.quittingForUpdate = true
                 NSApp.terminate(nil)
             } catch {
                 self.installState = .idle
@@ -2381,7 +2383,7 @@ struct MenuWindowOpeners: ViewModifier {
                 DownloadsPanel.shared.show(manager: manager, tab: .history) { picked in urlString = picked }
             }
             .onReceive(NotificationCenter.default.publisher(for: .scorpenaOpenTrim)) { _ in
-                TrimPanel.shared.show(manager: manager)
+                TrimPanel.shared.show()
             }
     }
 }
@@ -2391,7 +2393,6 @@ struct MenuWindowOpeners: ViewModifier {
 /// (the second row is the downloader inside the app).
 struct AppUpdateBlock: View {
     @ObservedObject var checker: UpdateChecker
-    @ObservedObject var manager: DownloadManager
     /// The language can be changed with this window open: this row has to be redrawn in the new language too.
     @ObservedObject private var language = LanguageSettings.shared
 
@@ -2404,7 +2405,7 @@ struct AppUpdateBlock: View {
             HStack(spacing: 10) {
                 if checker.updateAvailable {
                     // Laid out like the downloader's row below: the button first, the text to its right.
-                    Button(tr("Обновить")) { checker.startUpdate(downloadInProgress: manager.isRunning) }
+                    Button(tr("Обновить")) { checker.startUpdate() }
                         .buttonStyle(SoftPillStyle(compact: true))
                         .disabled(checker.installState != .idle)
                     Text(trf("Версия %@. Доступна новая: %@.", current, checker.latestVersion ?? ""))
