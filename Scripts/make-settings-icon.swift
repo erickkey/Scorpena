@@ -1,10 +1,9 @@
-// Draws the icon of the "Открыть настройки" shortcut that sits in the DMG:
-// swift make-settings-icon.swift <out.png>
-// A black rounded square with a white gear — the same family as the app icon.
+// Draw a DMG shortcut icon: swift make-settings-icon.swift <out.png> [SF Symbol]
 
 import AppKit
 
 let out = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "settings-icon.png"
+let symbolName = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "gearshape.fill"
 let S = 1024
 
 guard let rep = NSBitmapImageRep(
@@ -28,9 +27,9 @@ ctx.setLineWidth(6)
 ctx.addPath(path)
 ctx.strokePath()
 
-// white gear
+// White symbol in the same style as the settings shortcut.
 let config = NSImage.SymbolConfiguration(pointSize: 420, weight: .regular)
-guard let symbol = NSImage(systemSymbolName: "gearshape.fill", accessibilityDescription: nil)?
+guard let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
     .withSymbolConfiguration(config) else { fatalError("no symbol") }
 let size = symbol.size
 let tinted = NSImage(size: size)

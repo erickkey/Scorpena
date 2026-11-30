@@ -15,7 +15,6 @@ set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 APP="${1:-}"
 OUT="${2:-$HOME/Desktop}"
-BG="$HERE/dmg-background.png"
 VOL="Scorpena"
 
 # ---- locate the app --------------------------------------------------------
@@ -33,23 +32,8 @@ echo "packaging: $APP"
 
 # ---- clean copy + ad-hoc sign -------------------------------------------------
 WORK="$(mktemp -d)"
-MOUNT="$WORK/mounted"
-STAGE="$WORK/stage"
 LEGACY_STAGE="$WORK/legacy"
-mounted=false
-
-detach_image() {
-    hdiutil detach "$MOUNT" >/dev/null 2>&1 || hdiutil detach "$MOUNT" -force >/dev/null
-}
-
-cleanup() {
-    if "$mounted" && ! detach_image; then
-        echo "Could not detach the packaging image at $MOUNT. Temporary files were kept." >&2
-        return 1
-    fi
-    rm -rf "$WORK"
-}
-trap cleanup EXIT
+trap 'rm -rf "$WORK"' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -81,19 +65,10 @@ echo "→ $ZIP"
 
 # ---- dmg with styled window ----------------------------------------------
 DMG="$OUT/$NAME.dmg"
-TMP_DMG="$WORK/packaging.dmg"
-mkdir "$STAGE" "$MOUNT"
-
-cp -R "$APP" "$STAGE/"
-ln -s /Applications "$STAGE/Applications"
-if [ -f "$BG" ]; then
-    mkdir "$STAGE/.background"
-    cp "$BG" "$STAGE/.background/bg.png"
-fi
 # "Открыть настройки" — a shortcut that opens Privacy & Security straight away
 # (for the "can't be opened" case); an .inetloc keeps working with the
 # download quarantine flag where a .webloc to this address does not.
-SETTINGS_FILE="$STAGE/Открыть настройки.inetloc"
+SETTINGS_FILE="$WORK/Открыть настройки.inetloc"
 cat > "$SETTINGS_FILE" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -110,62 +85,24 @@ if [ -f "$HERE/settings-icon.png" ]; then
 fi
 SetFile -a E "$SETTINGS_FILE" 2>/dev/null || true   # hide the extension
 
-# volume icon = app icon
-if [ -f "$APP/Contents/Resources/AppIcon.icns" ]; then
-    cp "$APP/Contents/Resources/AppIcon.icns" "$STAGE/.VolumeIcon.icns"
-    SetFile -a C "$STAGE" 2>/dev/null || true
+# The layout writes the destination into this file once the drop folder is known.
+LAUNCH_FILE="$WORK/Запустить Scorpena.fileloc"
+touch "$LAUNCH_FILE"
+swift "$HERE/make-settings-icon.swift" "$WORK/launch-icon.png" play.fill
+swift "$HERE/set-file-icon.swift" "$WORK/launch-icon.png" "$LAUNCH_FILE"
+
+# Write Finder's icon-view records, including the background bookmark, into the
+# image itself. This works with Finder closed and with another Scorpena volume mounted.
+swift "$HERE/make-dmg-background.swift" "$WORK/installer.tiff"
+if ! python3 -c 'import dmgbuild' 2>/dev/null; then
+    python3 -m pip install --disable-pip-version-check --target "$WORK/layout-tools" 'dmgbuild==1.6.5'
+    export PYTHONPATH="$WORK/layout-tools${PYTHONPATH:+:$PYTHONPATH}"
 fi
-
-SIZE_KB=$(( $(du -sk "$STAGE" | cut -f1) + 40000 ))
-hdiutil create -srcfolder "$STAGE" -volname "$VOL" -fs HFS+ \
-    -format UDRW -size "${SIZE_KB}k" "$TMP_DMG" >/dev/null
-
-hdiutil attach "$TMP_DMG" -mountpoint "$MOUNT" -readwrite -noverify -noautoopen >/dev/null
-mounted=true
-sleep 1
-
-osascript - "$MOUNT" "$NAME.app" >/dev/null 2>&1 <<'APPLESCRIPT' || echo "note: could not style the DMG window (approve 'Terminal → control Finder' and re-run for the arrow layout)"
-on run argv
-    set imageRoot to (POSIX file (item 1 of argv)) as alias
-    set appName to item 2 of argv
-    tell application "/System/Library/CoreServices/Finder.app"
-        set imageWindow to make new Finder window with properties {target:imageRoot}
-        set current view of imageWindow to icon view
-        set toolbar visible of imageWindow to false
-        set statusbar visible of imageWindow to false
-        set the bounds of imageWindow to {200, 120, 840, 628}
-        set opts to the icon view options of imageWindow
-        set arrangement of opts to not arranged
-        set icon size of opts to 96
-        set text size of opts to 12
-        try
-            set label position of opts to bottom
-        end try
-        try
-            -- white icon labels, for the dark background
-            set color of opts to {65535, 65535, 65535}
-        end try
-        try
-            set background picture of opts to file ".background:bg.png"
-        end try
-        set position of item appName of imageWindow to {150, 190}
-        set position of item "Applications" of imageWindow to {490, 190}
-        try
-            set position of item "Открыть настройки.inetloc" of imageWindow to {112, 372}
-        end try
-        update imageRoot without registering applications
-        delay 1
-        close imageWindow
-    end tell
-end run
-APPLESCRIPT
-
-sync
-detach_image
-mounted=false
-
-rm -f "$DMG"
-hdiutil convert "$TMP_DMG" -format UDZO -imagekey zlib-level=9 -o "$DMG" >/dev/null
+python3 -m dmgbuild --no-hidpi -s "$HERE/dmg-layout.py" \
+    -D "app=$APP" -D "shortcut=$SETTINGS_FILE" -D "launcher=$LAUNCH_FILE" -D "background=$WORK/installer.tiff" \
+    "$VOL" "$WORK/$NAME.dmg"
+hdiutil verify "$WORK/$NAME.dmg" >/dev/null
+mv -f "$WORK/$NAME.dmg" "$DMG"
 echo "→ $DMG"
 
 # ---- legacy dmg for apps that are already installed ----------------------------
@@ -183,8 +120,3 @@ if [ "$NAME" = "Scorpena" ]; then
         -format UDZO -imagekey zlib-level=9 "$LEGACY_DMG" >/dev/null
     echo "→ $LEGACY_DMG   (for older versions' in-app update)"
 fi
-
-echo
-echo "Send $NAME.dmg (or .zip). First launch on another Mac:"
-echo "  right-click the app → Open → Open"
-echo "  if it says \"damaged\":  xattr -dr com.apple.quarantine /Applications/$NAME.app"
