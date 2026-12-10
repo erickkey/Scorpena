@@ -1,14 +1,10 @@
 import Foundation
 import AppKit
+import CryptoKit
 
-/// Automatic, anonymous reports to the developer about failures that matter —
-/// the kind a friend would never think to write about. Nothing here ever
-/// includes a link, a file name or anything personal: only app/system
-/// versions, the kind of failure and a short technical reason.
-///
-/// Each kind of report is sent at most once per ~20 hours per install, and
-/// at most a handful per day overall, so a persistent problem can't flood
-/// the bot. The user can switch all of it off in «Дополнительно».
+/// Automatic reports to the developer. Download failures include the source page.
+/// Each download error gets up to three reports per video and install.
+/// The user can turn off reporting in «Дополнительно».
 enum DiagnosticReporter {
     static let enabledKey = "sendDiagnosticReports"
     static var enabled: Bool {
@@ -36,20 +32,57 @@ enum DiagnosticReporter {
     private static var sending = false
     private static var retryScheduled = false
 
-    static func report(_ kind: Kind, details: String, cause: String? = nil) {
+    /// Keep pending messages and delivery acknowledgements together so a restart can't
+    /// lose a message between removing it from the queue and recording its delivery.
+    struct Outbox {
+        private static let storeKey = "diagnosticOutbox"
+        private static let downloadPrefix = "download:"
+        private(set) var pending: [String: String]
+        private var sent: [String: Double]
+
+        init(from defaults: UserDefaults) {
+            if let state = defaults.dictionary(forKey: Self.storeKey) {
+                pending = state["pending"] as? [String: String] ?? [:]
+                sent = state["sent"] as? [String: Double] ?? [:]
+            } else {
+                pending = defaults.dictionary(forKey: pendingKey) as? [String: String] ?? [:]
+                sent = defaults.dictionary(forKey: sentKey) as? [String: Double] ?? [:]
+            }
+        }
+
+        func save(to defaults: UserDefaults) {
+            defaults.set(["pending": pending, "sent": sent], forKey: Self.storeKey)
+            defaults.removeObject(forKey: pendingKey)
+            defaults.removeObject(forKey: sentKey)
+        }
+
+        mutating func enqueue(_ kind: Kind, downloadCause: String?, at now: TimeInterval,
+                              message: @autoclosure () -> String) {
+            sent = sent.filter { $0.key.hasPrefix(Self.downloadPrefix) || now - $0.value < 20 * 3600 }
+            let keys = downloadCause.map { cause in
+                (1...3).map { "\(Self.downloadPrefix)\(cause):\($0)" }
+            } ?? [kind.rawValue]
+            guard let key = keys.first(where: { sent[$0] == nil && pending[$0] == nil }) else { return }
+            pending[key] = message()
+        }
+
+        mutating func confirm(_ key: String, at now: TimeInterval) {
+            pending.removeValue(forKey: key)
+            sent[key] = now
+        }
+
+        mutating func discardPending() { pending.removeAll() }
+    }
+
+    static func report(_ kind: Kind, details: String, downloadCause: String? = nil) {
         guard enabled, AppSupport.isReal else { return }
         delivery.async {
             guard enabled else { return }
-            let key = cause ?? kind.rawValue
             let defaults = UserDefaults.standard
-            let now = Date().timeIntervalSince1970
-            let recent = (defaults.dictionary(forKey: sentKey) as? [String: Double] ?? [:]).filter { now - $0.value < 20 * 3600 }
-            defaults.set(recent, forKey: sentKey)
-            var pending = defaults.dictionary(forKey: pendingKey) as? [String: String] ?? [:]
-            if recent[key] == nil && pending[key] == nil {
-                pending[key] = "⚠️ Автоотчёт: \(kind.rawValue)\n\(environmentLine())\n\n\(String(details.prefix(2800)))"
-                defaults.set(pending, forKey: pendingKey)
-            }
+            var outbox = Outbox(from: defaults)
+            outbox.enqueue(kind, downloadCause: downloadCause, at: Date().timeIntervalSince1970,
+                           message: "⚠️ Автоотчёт: \(kind.rawValue)\n\(environmentLine())\n\n\(String(details.prefix(2800)))")
+            outbox.save(to: defaults)
             deliverNext()
         }
     }
@@ -61,20 +94,22 @@ enum DiagnosticReporter {
 
     private static func deliverNext() {
         let defaults = UserDefaults.standard
-        guard enabled else { defaults.removeObject(forKey: pendingKey); return }
+        var outbox = Outbox(from: defaults)
+        guard enabled else {
+            outbox.discardPending()
+            outbox.save(to: defaults)
+            return
+        }
         guard !sending, !retryScheduled,
-              let (key, text) = (defaults.dictionary(forKey: pendingKey) as? [String: String])?.first else { return }
+              let (key, text) = outbox.pending.first else { return }
         sending = true
         sendMessage(text) { ok in
             delivery.async {
                 sending = false
                 if ok {
-                    var pending = defaults.dictionary(forKey: pendingKey) as? [String: String] ?? [:]
-                    pending.removeValue(forKey: key)
-                    defaults.set(pending, forKey: pendingKey)
-                    var recent = defaults.dictionary(forKey: sentKey) as? [String: Double] ?? [:]
-                    recent[key] = Date().timeIntervalSince1970
-                    defaults.set(recent, forKey: sentKey)
+                    var current = Outbox(from: defaults)
+                    current.confirm(key, at: Date().timeIntervalSince1970)
+                    current.save(to: defaults)
                     deliverNext()
                 } else {
                     retryScheduled = true
@@ -249,10 +284,46 @@ enum DiagnosticReporter {
         return RunResult(status: process.terminationStatus, killedBySignal: process.terminationReason == .uncaughtSignal)
     }
 
-    static func noteDownloadFailure(category: String, host: String?, log: String) {
+    static func noteDownloadFailure(category: String, source: String, log: String) {
+        let failure = downloadFailureReport(category: category, source: source, log: log)
+        report(.repeatedFailures, details: failure.details, downloadCause: failure.cause)
+    }
+
+    static func downloadFailureReport(category: String, source: String, log: String) -> (details: String, cause: String) {
+        let url = DownloadManager.normalizedURLString(source)
+        let page = DownloadManager.isYouTubeLink(url) ? DownloadLink.key(url) : url
+        let site = URLComponents(string: url)?.host ?? "?"
         let reason = lastErrorLine(in: log)
-        let site = host ?? "?"
-        report(.repeatedFailures, details: "\(site) — \(category)\n\(reason)", cause: "\(site)|\(category)|\(reason)")
+        var lines = ["\(site) — \(category)"]
+        var videoKey = page
+        if var parts = URLComponents(string: page), let scheme = parts.scheme?.lowercased(), ["https", "http"].contains(scheme),
+           let host = parts.host, !host.isEmpty {
+            parts.user = nil
+            parts.password = nil
+            parts.host = host.lowercased()
+            let items = parts.queryItems ?? []
+            let ignored: Set<String> = ["fbclid", "gclid", "si", "t", "start", "token", "access_token", "signature", "expires"]
+            let stableItems = items.filter {
+                let name = $0.name.lowercased()
+                return !name.hasPrefix("utm_") && !ignored.contains(name)
+            }
+            parts.queryItems = stableItems.isEmpty ? nil : stableItems
+            if parts.fragment?.hasPrefix("t=") == true { parts.fragment = nil }
+            videoKey = parts.string ?? page
+            parts.fragment = nil
+            // Keep query-based video and playlist IDs, drop tracking and access tokens.
+            let idFields: Set<String> = ["v", "id", "list", "video", "video_id", "videoid", "clip", "clip_id", "z", "st.mvid"]
+            let identifiers = items.filter { idFields.contains($0.name.lowercased()) }
+            parts.queryItems = identifiers.isEmpty ? nil : identifiers
+            if let link = parts.string { lines.append(link) }
+        }
+        if !reason.isEmpty { lines.append(reason) }
+        // Page IDs can be case-sensitive. YouTube aliases have already been canonicalized.
+        // For unclassified errors the sanitized technical reason distinguishes different failures.
+        let generic = ["неизвестная ошибка", "ошибка плейлиста", "ошибка предпросмотра", "требуется вход / проверка на бота"].contains(category)
+        let identity = [videoKey, category, generic ? reason : ""].joined(separator: "\n")
+        let digest = Data(SHA256.hash(data: Data(identity.utf8))).base64EncodedString()
+        return (lines.joined(separator: "\n"), digest)
     }
 
     /// yt-dlp's last "ERROR:" line with the site/video-id prefix and any link removed.

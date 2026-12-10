@@ -1,8 +1,7 @@
 import Foundation
 
-/// The container «Скачать видео» saves. MP4 and MOV hold H.264 (plays
-/// everywhere, converted afterwards when a site only has something else); WebM
-/// and MKV keep the site's own streams.
+/// The container «Скачать видео» saves. MP4 and MOV prefer H.264 for SDR.
+/// HDR keeps a compatible stream or uses a 10-bit encoder.
 enum VideoFormat: String, CaseIterable, Identifiable {
     case mp4, mov, webm, mkv
 
@@ -22,10 +21,91 @@ enum VideoFormat: String, CaseIterable, Identifiable {
         }
     }
 
-    /// MP4 and MOV are checked afterwards and converted to H.264 when needed.
+    /// MP4 and MOV are checked afterwards and converted to H.264 for SDR when needed.
     var convertsToH264: Bool { self == .mp4 || self == .mov }
 
     static let fileExtensions: Set<String> = ["mp4", "mkv", "webm", "mov", "m4v"]
+}
+
+enum VideoStreamSelection {
+    // yt-dlp returns its formats in this order in the probe, worst first.
+    static let sortArguments = ["--format-sort-force", "-S", "height,res,hdr,fps"]
+
+    static func formatSelector(height: Int?, exact: Bool, stripAudio: Bool, playlistLimit: Bool = false) -> String {
+        guard let height else { return stripAudio ? "bv*" : "bv*+ba/bv*" }
+        if exact {
+            let video = "bv*[height=\(height)]"
+            return stripAudio ? video : "\(video)+ba/\(video)"
+        }
+        if playlistLimit {
+            let within = "bv*[height<=\(height)]"
+            let above = "wv*[height>\(height)]"
+            let unknown = "bv*[height<=?\(height)]"
+            // Prefer a source at or below the requested resolution. If there are only larger
+            // versions, choose the smallest one for downscaling to the playlist limit.
+            let alternatives = [within, above, unknown]
+            return (stripAudio ? alternatives : alternatives.flatMap { ["\($0)+ba", $0] }).joined(separator: "/")
+        }
+        let known = "[height<=\(height)]"
+        let includingUnknown = "[height<=?\(height)]"
+        return stripAudio ? "bv*\(known)/b\(known)/bv*\(includingUnknown)"
+            : "bv*\(known)+ba/b\(known)/bv*\(includingUnknown)+ba/b\(includingUnknown)/bv*\(includingUnknown)"
+    }
+
+    struct Sizes {
+        var heights: [Int] = []
+        var withAudio: [Int: Int64] = [:]
+        var withoutAudio: [Int: Int64] = [:]
+    }
+
+    static func sizes(formats: [[String: Any]], duration: Double?) -> Sizes {
+        func estimate(_ format: [String: Any], bitrateKey: String = "tbr", useReportedSize: Bool = true) -> Int64? {
+            if useReportedSize {
+                for key in ["filesize", "filesize_approx"] {
+                    if let bytes = (format[key] as? NSNumber)?.int64Value, bytes > 0 { return bytes }
+                }
+            }
+            guard let duration, let bitrate = (format[bitrateKey] as? NSNumber)?.doubleValue else { return nil }
+            let bytes = duration * bitrate * 125
+            guard bytes >= 1, bytes < Double(Int64.max) else { return nil }
+            return Int64(bytes)
+        }
+
+        let formats = formats.filter { ($0["has_drm"] as? Bool) != true }
+        let audio = formats.last {
+            guard $0["vcodec"] as? String == "none", let codec = $0["acodec"] as? String else { return false }
+            return codec != "none"
+        }
+        let audioBytes = audio.flatMap { estimate($0) ?? estimate($0, bitrateKey: "abr") }
+        var result = Sizes()
+        var seen = Set<Int>()
+        for video in formats.reversed() {
+            guard let codec = video["vcodec"] as? String, codec != "none",
+                  let height = video["height"] as? Int, height > 0, seen.insert(height).inserted else { continue }
+            result.heights.append(height)
+            let hasAudio = video["acodec"] as? String != "none"
+            let videoBytes = estimate(video)
+            if hasAudio {
+                result.withAudio[height] = videoBytes
+                if let videoBytes, let muxedAudio = estimate(video, bitrateKey: "abr", useReportedSize: false), videoBytes > muxedAudio {
+                    result.withoutAudio[height] = videoBytes - muxedAudio
+                } else {
+                    result.withoutAudio[height] = estimate(video, bitrateKey: "vbr", useReportedSize: false)
+                }
+            } else {
+                result.withoutAudio[height] = videoBytes
+                if let videoBytes {
+                    if let audioBytes, audioBytes <= Int64.max - videoBytes {
+                        result.withAudio[height] = videoBytes + audioBytes
+                    } else if audio == nil {
+                        result.withAudio[height] = videoBytes
+                    }
+                }
+            }
+        }
+        result.heights.sort(by: >)
+        return result
+    }
 }
 
 /// The format «Скачать звук» saves.
@@ -186,7 +266,7 @@ extension QueuedDownload {
     /// Everything that makes one file differ from another of the same link.
     var settingsKey: String {
         [audioOnly ? "a" + audioFormat.rawValue : "v" + videoFormat.rawValue,
-         audioOnly ? "0" : String(maxHeight ?? 0),
+         audioOnly ? "0" : (exactHeight == true ? "exact-" : "") + String(maxHeight ?? 0),
          stripAudio && !audioOnly ? "mute" : "",
          section?.fileTag ?? ""].joined(separator: "|")
     }
@@ -205,6 +285,8 @@ struct UnfinishedDownload: Codable, Equatable {
     var audioFormat: String
     var name: String?
     var section: ClipSection? = nil
+    var exactHeight: Bool? = nil
+    var playlistLimit: Bool? = nil
 
     private static let key = "unfinishedDownload"
 

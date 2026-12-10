@@ -5,6 +5,12 @@ import Combine
 struct ScorpenaApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
+    init() {
+        // The three download forms share this choice for the current launch.
+        // Queued and paused jobs keep their own stripAudio value.
+        UserDefaults.standard.removeObject(forKey: "videoNoAudio")
+    }
+
     var body: some Scene {
         WindowGroup {
             ContentView()
@@ -195,6 +201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        TrimModel.cancelPrefetch()
         DownloadHistory.shared.prune()
     }
 

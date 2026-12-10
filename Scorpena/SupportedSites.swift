@@ -1,20 +1,13 @@
 import Foundation
 
-/// Domains pulled from yt-dlp's own extractor list (`yt-dlp --list-extractors`,
-/// resolved to a real domain via each extractor's test URL, falling back to a
-/// regex match against its `_VALID_URL` pattern where there's no test case).
-/// This is a soft, informational check, not a hard gate — yt-dlp itself has
-/// no real "unsupported domain" concept: any http(s) link it doesn't
-/// recognize falls through to its generic page-scraping extractor and it
-/// tries anyway. A missing domain here just means "not one of the ~1150
-/// sites with their own dedicated parser" — worth a gentle heads-up, never a
-/// blocked download (a live network probe for this was tried once already
-/// and removed for giving false negatives — see CLAUDE.md).
+/// Local lookup for the hint under a link. The original catalogue uses parent domains.
+/// Additional hosts come from matching test URLs in working, dedicated yt-dlp extractors.
+/// An unlisted link can still be downloaded.
 enum SupportedSites {
     static func isKnown(host: String) -> Bool {
         var h = host.lowercased()
         if h.hasPrefix("www.") { h.removeFirst(4) }
-        if domains.contains(h) { return true }
+        if domains.contains(h) || verifiedHosts.contains(h) { return true }
         // Walk up subdomains: m.facebook.com / touch.facebook.com should
         // still match a plain "facebook.com" entry.
         var parts = h.split(separator: ".")
@@ -218,5 +211,107 @@ enum SupportedSites {
     "youporn.com", "youtu.be", "youtube-dl.bandcamp.com", "youtube.com", "zaiko.io", "zan-live.com",
     "zapiks.fr", "zattoo.com", "zdf.de", "zeenews.india.com", "zen.yandex.ru", "zenporn.com",
     "zetland.dk", "zhihu.com", "zingmp3.vn", "zonevideo.telequebec.tv", "zoom.us",
+    ]
+
+    // Additional public hosts from yt-dlp 2026.12.06. Match exactly: one supported
+    // publisher or player does not imply support for its sibling subdomains.
+    private static let verifiedHosts: Set<String> = [
+        "10play.com.au", "2doc.nl", "6abc.com", "7sur7.be", "859c1818ed614cc5b0047439470927b0.msvdn.net",
+        "academymel.getcourse.ru", "aetv.com", "afloweroutofstone.tumblr.com", "albertalacrossetv.com", "amazon.es",
+        "amica.it", "andrewzimmern.substack.com", "api.nexxcdn.com", "app.screencastify.com", "arc.nexx.cloud",
+        "archives-canalc2.u-strasbg.fr", "ardsounds.de", "asahitv.fi", "atlutd.com", "austinfc.com",
+        "bahry.com", "bancpublic.telequebec.tv", "barrons.com", "bartlebyshop.tumblr.com", "bbcamerica.com",
+        "bigbrothercanada.ca", "biliintl.com", "biobiochile.cl", "bonnier-publications-danmark.23video.com", "brcountdown.mixlr.com",
+        "brown.hosted.panopto.com", "bundestag.de", "burgenland.orf.at", "businessinsider.com", "businessinsider.com.pl",
+        "businessinsider.nl", "ca.bbcollab.com", "cctv.cntv.cn", "cdn.jwplayer.com", "cf-api-2.vhcdn.com",
+        "cfmontreal.com", "chaturbate.eu", "chaturbate.global", "chicagofirefc.com", "chiefs.com",
+        "chorki.com", "cinema.popcorntv.it", "ciscolive.com", "cloudflarestream.com", "cn.bongacams.com",
+        "collegerama.tudelft.nl", "coloradorapids.com", "columbuscrew.com", "cookscountry.com", "cooksillustrated.com",
+        "cool.iprima.cz", "coucou.telequebec.tv", "cuatro.com", "customer-aw5py76sw8wyqzmh.cloudflarestream.com", "dai.ly",
+        "dcunited.com", "de.bongacams.net", "di.se", "digitalops.sandia.gov", "discovery.com",
+        "discoveryplus.dk", "discoveryplus.es", "discoveryplus.fi", "discoveryplus.no", "discoveryplus.se",
+        "disneychannel.ca", "disneychannel.de", "disneyjunior.disney.com", "disneyjunior.en.disneyme.com", "disneynow.com",
+        "diynetwork.com", "doma.nova.cz", "dominustempori.tumblr.com", "douyutv.com", "dplay.dk",
+        "dplay.fi", "dplay.jp", "dplay.no", "dr-massive.com", "drive.usercontent.google.com",
+        "dvojka.rozhlas.cz", "dzen.ru", "elcomidista.elpais.com", "electures.uni-muenster.de", "elpais.com",
+        "embed.backscreen.com", "embed.kwikmotion.com", "embed.mychannels.video", "embed.rtl.nl", "embed.videodelivery.net",
+        "embed.vidyard.com", "english.cntv.cn", "ent.cntv.cn", "epam-my.sharepoint.com", "epv.elpais.com",
+        "es-us.noticias.yahoo.com", "es.dplay.com", "es.pinkbike.org", "espnfc.com", "espnfc.us",
+        "etcanada.com", "eu.bbcollab.com", "eurosport.com.tr", "eurosport.de", "eurosport.dk",
+        "eurosport.es", "eurosport.fr", "eurosport.hu", "eurosport.it", "eurosport.nl",
+        "eurosport.no", "eurosport.ro", "f5842579ff984c1c98d63b8d789673eb.msvdn.net", "fanda.nova.cz", "fansofcolor.tumblr.com",
+        "fast.wistia.com", "fccincinnati.com", "fcdallas.com", "figureitoutbaseball.com", "film.onet.pl",
+        "folkhogskolekanalen.screen9.tv", "foodnetwork.ca", "foodnetwork.com", "franceinfo.fr", "freeform.com",
+        "fxnow.fxnetworks.com", "fyi.tv", "gaismasmandalas.getcourse.io", "gameclips.io", "gamepro.de",
+        "gbnews.uk", "gdansk-stare-miasto.webcamera.pl", "ge.globo.com", "geekcity.mave.digital", "gelderlander.nl",
+        "gma.yahoo.com", "gq.globo.com", "greaternyace.sharepoint.com", "gshow.globo.com", "hclips.com",
+        "hdzog.com", "hdzog.tube", "hellporno.net", "hirado.hu", "history.ca",
+        "historyvault.com", "hoichoi.tv", "hotmovs.com", "hotmovs.tube", "houstondynamofc.com",
+        "hr-fernsehen.de", "hr.n1info.com", "hsbi.de", "hyvinvointitv.fi", "ifc.com",
+        "iheartpodcastnetwork.com", "inez.fi", "inporn.com", "intermiamicf.com", "invidio.us",
+        "iprima.cz", "it.dplay.com", "ivi.tv", "izoobasisschool.sharepoint.com", "jphl.vidflex.tv",
+        "jujanon.tumblr.com", "jupiterpluss.err.ee", "kaernten.orf.at", "kinder.wdr.de", "klasika.lsm.lv",
+        "krimi.iprima.cz", "la7play.it", "lafc.com", "lagalaxy.com", "lasteekraan.err.ee",
+        "lci.fr", "learning.oreilly.com", "lequipe.fr", "lesports.com", "link.brightcove.com",
+        "listen.prx.org", "live.libraries.psu.edu", "live.vkplay.ru", "live.vkvideo.ru", "logo.de",
+        "love.iprima.cz", "lr1.lsm.lv", "lr2.lsm.lv", "lr4.lsm.lv", "m.qtfm.cn",
+        "m.weibo.cn", "m4sport.hu", "main.bsky.dev", "mais.uol.com.br", "manibeauty.getcourse.ru",
+        "maraya.sba.net.ae", "marquee.tv", "maskofthedragon.tumblr.com", "masterchef.sky.it", "medaudio.medicine.iu.edu",
+        "mediaset.es", "mediasetplay.mediaset.it", "mediasite.ntnu.no", "mediasite.uib.no", "mediatn.cms.nova.cz",
+        "microsoft.sharepoint.com", "monumentalsportsnetwork.com", "moto.onet.pl", "msnbc.com", "music.yandex.com",
+        "mychannels.video", "myfbcgreenville.vidflex.tv", "mylifetime.com", "n1info.rs", "n1info.si",
+        "na-training-1.hosted.panopto.com", "naba.lsm.lv", "nashvillesc.com", "nbcboston.com", "ncpa-classic.com",
+        "news.cctv.com", "newyorkredbulls.com", "nico.ms", "noe.orf.at", "noticias.band.uol.com.br",
+        "noticias.uol.com.br", "nova.rs", "novaplus.nova.cz", "npo3.nl", "npostart.nl",
+        "nrksuper.no", "ntr.nl", "nycfc.com", "oe1.orf.at", "oe3.orf.at",
+        "oglobo.globo.com", "onenews.co.nz", "onet100.vod.pl", "onf.ca", "onsen.ag",
+        "ooe.orf.at", "oppetarkiv.se", "oreilly.com", "orlandocitysc.com", "oxygen.com",
+        "patricia-taxxon.tumblr.com", "pbssocal.org", "pcmag.com", "peertube.tv", "peertube2.cpy.re",
+        "permanto.fi", "persuasion1.substack.com", "philadelphiaunion.com", "pieci.lv", "piwiplus.fr",
+        "play.aetv.com", "play.iprima.cz", "play.mylifetime.com", "play.su.se", "play.swissinfo.ch",
+        "play.tudou.com", "play.tv3.ee", "play.vidyard.com", "playback.api.streaks.jp", "player-backend.cnevids.com",
+        "player.cnevids.com", "player.mediadelivery.net", "player.mux.com", "player.piksel.com", "player.simplecast.com",
+        "player.theplatform.com", "plejada.pl", "pm-wissen.com", "polskieradio24.pl", "pornhub.net",
+        "pornhub.org", "pornhubpremium.com", "pps.tv", "prask.nova.cz", "privatehomeclips.com",
+        "prophecywatchers.subspla.sh", "prozdvoices.tumblr.com", "radiokierowcow.pl", "radioteatris.lsm.lv", "rai.it",
+        "raibz.rai.it", "raiders.com", "redditmedia.com", "redeglobo.globo.com", "redirect.invidious.io",
+        "redtube.com.br", "revolutionsoccer.net", "roya.tv", "rsl.com", "rtl.nl",
+        "rtr.ch", "saavn.com", "salesforce.vidyard.com", "salzburg.orf.at", "sat7plus.org",
+        "sbnation.com", "seriesplus.com", "servus.com", "seznam.cz", "share.vidyard.com",
+        "shieldfoss.tumblr.com", "showcase.ca", "silami.tumblr.com", "silenticetv.com", "silverfoxstole.tumblr.com",
+        "sjearthquakes.com", "soundersfc.com", "southparkstudios.com", "spiderman.marvelkids.com", "sport1tv.ru",
+        "sport5.co.il", "sportingkc.com", "sports.yahoo.com", "sportschau.de", "sporza.be",
+        "spreaker.com", "starwars.com", "static.rtl.nl", "static3.mediasetplay.mediaset.it", "steiermark.orf.at",
+        "stream.cz", "studyflix.de", "stvr.sk", "suite.icareus.com", "sundancetv.com",
+        "telebaern.tv", "telemundoarizona.com", "telequebec.tv", "testplayer.vgtrk.com", "tg24.sky.it",
+        "the-sun.com", "thejacksonlaboratory.ent.box.com", "thelink.hubs.vidyard.com", "thirteen.org", "thumbzilla.com",
+        "tiktokv.com", "timbers.com", "tirol.orf.at", "tlc.de", "tntdrama.com",
+        "today.com", "torontofc.ca", "travelchannel.com", "trueid.ph", "trutv.com",
+        "tubepornclassic.com", "tuffhedemantv.com", "tum.live", "tumblr.com", "tv.cctv.com",
+        "tv.cntv.cn", "tv.nova.cz", "tv.nrksuper.no", "tv2east.dk", "tv2fyn.dk",
+        "tv2kosmopol.dk", "tv2lorry.dk", "tv2nord.dk", "tv2ostjylland.dk", "tv3play.ee",
+        "tv3play.skaties.lv", "tv3play.tv3.ee", "tv4play.se", "tvcast.naver.com", "tvmidtvest.dk",
+        "tvopen.gr", "tvp.info", "tvplay.skaties.lv", "tvpparlament.pl", "tvpworld.com",
+        "tvuol.uol.com.br", "tw.video.yahoo.com", "tweet.lambda.dance", "txxx.tube", "ucc.cloud.panopto.eu",
+        "uipsyc.mediasite.com", "unisa.au.panopto.com", "upornia.com", "upornia.tube", "urskola.se",
+        "us.bbcollab.com", "uskudaredutr-my.sharepoint.com", "utexas.app.box.com", "utsa.hosted.panopto.com", "uvp-apapublisher.sf.apa.at",
+        "uvp-kleinezeitung.sf.apa.at", "uvp-rma.sf.apa.at", "v.youku.com", "vanityfair.com", "viaggi.corriere.it",
+        "vid.plus", "videakid.hu", "video.corrierealpi.gelocal.it", "video.disneyturkiye.com.tr", "video.en.disneyme.com",
+        "video.espresso.repubblica.it", "video.foxbusiness.com", "video.gazzanet.gazzetta.it", "video.gazzetta.it", "video.gazzettadimantova.gelocal.it",
+        "video.gazzettadimodena.gelocal.it", "video.gq.com", "video.huffingtonpost.it", "video.ibm.com", "video.ilpiccolo.gelocal.it",
+        "video.ilsecoloxix.it", "video.iltirreno.gelocal.it", "video.lanuovaferrara.gelocal.it", "video.laprovinciapavese.gelocal.it", "video.lasentinella.gelocal.it",
+        "video.mattinopadova.gelocal.it", "video.messaggeroveneto.gelocal.it", "video.nuovavenezia.gelocal.it", "video.repubblica.it", "video.toggle.sg",
+        "video.tribunatreviso.gelocal.it", "video.wordpress.com", "videofarm.daum.net", "videos.band.uol.com.br", "videos.disneylatino.com",
+        "videos.john-livingston.fr", "videos.minifiddlers.org", "videos.telusworldofscienceedmonton.ca", "vimp.weka-fachmedien.de", "vjav.com",
+        "vjav.tube", "vk.ru", "vksport.vkvideo.ru", "vkvideo.ru", "vn.trueid.net",
+        "voca.ro", "vod.jtbc.co.kr", "vod.ksite.de", "vorarlberg.orf.at", "vox.com",
+        "voyeurhit.com", "voyeurhit.tube", "vpro.nl", "vxxx.com", "watch.cloudflarestream.com",
+        "watch.knpb.org", "watch.lifetimemovieclub.com", "watchnebula.com", "wch2016.com", "webtools-859c1818ed614cc5b0047439470927b0.msvdn.net",
+        "webtools-f5842579ff984c1c98d63b8d789673eb.msvdn.net", "webtools.msvdn.net", "wetv.com", "whitecapsfc.com", "wien.orf.at",
+        "winnersview.com", "www2.univ-sba.dz", "wysokieobcasy.pl", "x.com", "xfactor.sky.it",
+        "xhamster.desi", "xhamster.one", "xhamster11.com", "xhamster2.com", "xhamster20.desi",
+        "xhamster26.com", "xhday.com", "xhvid.com", "xnxx3.com", "xvideos.es",
+        "yahoo.com", "yandex.com", "youreporter.it", "youtubekids.com", "zapiks.com",
+        "zapp.nl", "zdfheute.de", "zoom.iprima.cz", "zwearz.com",
     ]
 }

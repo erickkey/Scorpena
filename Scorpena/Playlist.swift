@@ -22,22 +22,23 @@ struct PlaylistLink {
         return PlaylistLink(hasVideo: hasVideo, listURL: "https://www.youtube.com/playlist?list=\(list)")
     }
 
-    /// A playlist address has no single video to probe. Offer height limits for its entries.
-    static func qualityLimits(for link: String) -> [Int]? {
-        guard detect(link)?.hasVideo == false else { return nil }
-        return [4320, 2160, 1440, 1080, 720, 480, 360, 240, 144]
-    }
-
     struct Entry {
         let url: String
         let title: String?
+    }
+
+    struct Contents {
+        let title: String?
+        let entries: [Entry]
+        let total: Int
+        var cookies: [String] = []
     }
 
     /// Reads the playlist's title and videos (without downloading anything).
     /// Blocking — call from a background queue. `entries` holds at most `limit`
     /// videos; `total` is how many the playlist really has.
     static func fetch(listURL: String, ytDlp: String, limit: Int = 1000, safariBlocked: inout Bool, failure: inout String)
-        -> (title: String?, entries: [Entry], total: Int)? {
+        -> Contents? {
         for cookies in DownloadManager.metadataCookieArgs(trySafari: true) {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: ytDlp)
@@ -67,7 +68,7 @@ struct PlaylistLink {
                 if DownloadManager.browserCookiesFailed(in: text, cookieArgs: cookies) { continue }
                 safariBlocked = false
                 if let issue = DownloadIssue.classify(text, link: listURL) { failure = issue.text }
-                else { DiagnosticReporter.noteDownloadFailure(category: "ошибка плейлиста", host: URL(string: listURL)?.host, log: text) }
+                else { DiagnosticReporter.noteDownloadFailure(category: "ошибка плейлиста", source: listURL, log: text) }
                 return nil
             }
 
@@ -84,7 +85,7 @@ struct PlaylistLink {
                 entries.append(Entry(url: url, title: clean(parts.count > 1 ? parts[1] : nil)))
             }
             if entries.isEmpty { safariBlocked = false; failure = tr("В плейлисте нет видео"); return nil }
-            return (title, Array(entries.prefix(limit)), entries.count)
+            return Contents(title: title, entries: Array(entries.prefix(limit)), total: entries.count, cookies: cookies)
         }
         return nil
     }
@@ -103,9 +104,84 @@ struct PlaylistLink {
     }
 }
 
+/// Reads real formats while the playlist dialog is open. The user can start with the best
+/// available quality immediately, and closing the dialog stops the format check.
+final class PlaylistQualityCheck: ObservableObject {
+    @Published private(set) var heights: [Int] = []
+    @Published private(set) var isChecking = false
+    private var process: Process?
+
+    // Ask yt-dlp for just the fields the picker needs, without the stream URLs or other metadata.
+    static let outputTemplate = "SCORPENA_PLAYLIST|%(formats.:.{height,vcodec,has_drm})j"
+
+    static func resolutions(in line: Data) -> [Int] {
+        let prefix = Data("SCORPENA_PLAYLIST|".utf8)
+        guard line.starts(with: prefix),
+              let formats = (try? JSONSerialization.jsonObject(with: Data(line.dropFirst(prefix.count)))) as? [[String: Any]] else { return [] }
+        return formats.compactMap { format in
+            guard let height = format["height"] as? Int, height > 0,
+                  let codec = format["vcodec"] as? String, codec != "none", (format["has_drm"] as? Bool) != true else { return nil }
+            return height <= 720 || [1080, 1440, 2160].contains(height) ? height : nil
+        }
+    }
+
+    func start(contents: PlaylistLink.Contents, ytDlp: String) {
+        var seen = Set<String>()
+        let urls = contents.entries.map(\.url).filter { seen.insert($0).inserted }
+        guard !urls.isEmpty else { return }
+        let tool = Process()
+        tool.executableURL = URL(fileURLWithPath: ytDlp)
+        tool.arguments = ["--skip-download", "--no-playlist", "--ignore-errors", "--no-warnings", "--socket-timeout", "10",
+                          "--print", Self.outputTemplate] + DownloadManager.jsRuntimeArgs() + contents.cookies + ["--"] + urls
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = DownloadManager.toolSearchPath(ytDlp: ytDlp)
+        tool.environment = env
+        let output = Pipe()
+        tool.standardOutput = output
+        tool.standardError = FileHandle.nullDevice
+        do { try tool.run() } catch { return }
+        process = tool
+        isChecking = true
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var buffer = Data()
+            var found = Set<Int>()
+            while let chunk = try? output.fileHandleForReading.read(upToCount: 8192), !chunk.isEmpty {
+                buffer.append(chunk)
+                var additions = Set<Int>()
+                while let newline = buffer.firstIndex(of: 10) {
+                    additions.formUnion(Self.resolutions(in: buffer.prefix(upTo: newline)))
+                    buffer.removeSubrange(...newline)
+                }
+                let newHeights = additions.subtracting(found)
+                if !newHeights.isEmpty {
+                    found.formUnion(newHeights)
+                    let heights = found.sorted(by: >)
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.process === tool else { return }
+                        self.heights = heights
+                    }
+                }
+            }
+            tool.waitUntilExit()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.process === tool else { return }
+                self.process = nil
+                self.isChecking = false
+            }
+        }
+    }
+
+    func cancel() {
+        if let process, process.isRunning { process.terminate() }
+        process = nil
+        isChecking = false
+    }
+}
+
 // MARK: - The question window
 
-enum PlaylistChoice { case whole, single, cancel }
+enum PlaylistChoice { case whole(maxHeight: Int?), single, cancel }
 
 /// «Это плейлист» — a window in the app's own style (like «Дополнительно» or the
 /// history), not a system alert. Closing it with the red button counts as «Отмена».
@@ -113,22 +189,22 @@ final class PlaylistQuestionPanel {
     static let shared = PlaylistQuestionPanel()
     private var window: NSWindow?
     private var closeObserver: NSObjectProtocol?
-    private var answered = false
-
-    func ask(message: String, canTakeWhole: Bool, canTakeSingle: Bool, onChoice: @escaping (PlaylistChoice) -> Void) {
+    func ask(message: String, canTakeWhole: Bool, canTakeSingle: Bool, quality: PlaylistQualityCheck?,
+             onChoice: @escaping (PlaylistChoice) -> Void) {
         NSApp.activate(ignoringOtherApps: true)
         window?.close()
-        answered = false
+        var answered = false
 
         func finish(_ choice: PlaylistChoice) {
             guard !answered else { return }
             answered = true
+            quality?.cancel()
             window?.close()
             onChoice(choice)
         }
 
         let win = makeDialogWindow(PlaylistQuestionView(
-            message: message, canTakeWhole: canTakeWhole, canTakeSingle: canTakeSingle, onChoose: finish))
+            message: message, canTakeWhole: canTakeWhole, canTakeSingle: canTakeSingle, quality: quality, onChoose: finish))
         win.makeKeyAndOrderFront(nil)
         window = win
 
@@ -143,20 +219,53 @@ private struct PlaylistQuestionView: View {
     let message: String
     let canTakeWhole: Bool
     let canTakeSingle: Bool
+    let quality: PlaylistQualityCheck?
     let onChoose: (PlaylistChoice) -> Void
 
     @ObservedObject private var languageSettings = LanguageSettings.shared
+    @State private var height = 0
 
     var body: some View {
         DialogLayout(title: tr("Это плейлист"), message: message, width: 540) {
+            if let quality { PlaylistQualityPicker(quality: quality, height: $height) }
+        } buttons: {
             DialogButton(title: tr("Отмена")) { onChoose(.cancel) }
             if canTakeSingle {
                 DialogButton(title: tr("Только это видео")) { onChoose(.single) }
             }
             if canTakeWhole {
-                DialogButton(title: tr("Весь плейлист"), primary: true) { onChoose(.whole) }
+                DialogButton(title: tr("Весь плейлист"), primary: true) {
+                    onChoose(.whole(maxHeight: height > 0 ? height : nil))
+                }
             }
         }
+    }
+}
+
+private struct PlaylistQualityPicker: View {
+    @ObservedObject private var languageSettings = LanguageSettings.shared
+    @ObservedObject var quality: PlaylistQualityCheck
+    @Binding var height: Int
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Picker(tr("Выбор качества:"), selection: $height) {
+                    Text(tr("Лучшее для каждого видео")).tag(0)
+                    ForEach(quality.heights, id: \.self) { height in
+                        Text(trf("До %dp", height)).tag(height)
+                    }
+                }
+                .pickerStyle(.menu)
+                DotsSpinner().opacity(quality.isChecking ? 1 : 0)
+                    .accessibilityHidden(!quality.isChecking)
+            }
+            Text(tr("Каждое видео скачается в выбранном качестве или в ближайшем доступном."))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.caption)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -179,7 +288,7 @@ enum PlaylistFlow {
 
     private static var reading = false
 
-    static func start(_ list: PlaylistLink, ytDlp: String?, maxHeight: Int?, audioOnly: Bool, stripAudio: Bool,
+    static func start(_ list: PlaylistLink, ytDlp: String?, audioOnly: Bool, stripAudio: Bool,
                       destination: URL, hooks: Hooks) {
         guard let ytDlp, !reading else { return }
         reading = true
@@ -197,14 +306,14 @@ enum PlaylistFlow {
                     if needsAccess { hooks.safariBlocked() }
                 }
                 guard result != nil || list.hasVideo else { return }
-                ask(list, result: result, maxHeight: maxHeight, audioOnly: audioOnly, stripAudio: stripAudio, destination: destination, hooks: hooks)
+                ask(list, result: result, ytDlp: ytDlp, audioOnly: audioOnly, stripAudio: stripAudio, destination: destination, hooks: hooks)
             }
         }
     }
 
     private static func ask(_ list: PlaylistLink,
-                            result: (title: String?, entries: [PlaylistLink.Entry], total: Int)?,
-                            maxHeight: Int?, audioOnly: Bool, stripAudio: Bool, destination: URL, hooks: Hooks) {
+                            result: PlaylistLink.Contents?,
+                            ytDlp: String, audioOnly: Bool, stripAudio: Bool, destination: URL, hooks: Hooks) {
         var text: String
         switch (result, list.hasVideo) {
         case let (result?, _) where result.total == 1:
@@ -219,9 +328,10 @@ enum PlaylistFlow {
         if let result, result.total > result.entries.count {
             text += "\n\n" + trf("За один раз добавятся первые %d.", result.entries.count)
         }
-        PlaylistQuestionPanel.shared.ask(message: text, canTakeWhole: result != nil, canTakeSingle: list.hasVideo) { choice in
+        let quality = result != nil && !audioOnly ? PlaylistQualityCheck() : nil
+        PlaylistQuestionPanel.shared.ask(message: text, canTakeWhole: result != nil, canTakeSingle: list.hasVideo, quality: quality) { choice in
             switch choice {
-            case .whole:
+            case .whole(let maxHeight):
                 if let result {
                     let added = enqueue(result, list: list, maxHeight: maxHeight, audioOnly: audioOnly, stripAudio: stripAudio, destination: destination)
                     hooks.status(added == 0 ? tr("Эти видео уже в очереди") : trf("В очередь добавлено видео: %d", added), added == 0)
@@ -233,10 +343,11 @@ enum PlaylistFlow {
                 break
             }
         }
+        if let result { quality?.start(contents: result, ytDlp: ytDlp) }
     }
 
     /// Puts every video of the playlist into the queue, in its own folder.
-    static func enqueue(_ result: (title: String?, entries: [PlaylistLink.Entry], total: Int), list: PlaylistLink,
+    static func enqueue(_ result: PlaylistLink.Contents, list: PlaylistLink,
                                 maxHeight: Int?, audioOnly: Bool, stripAudio: Bool, destination: URL,
                                 queue: DownloadQueue = .shared) -> Int {
         let folder = destination.appendingPathComponent(PlaylistLink.folderName(for: result.title), isDirectory: true)

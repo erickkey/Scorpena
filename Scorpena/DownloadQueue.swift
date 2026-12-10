@@ -39,6 +39,8 @@ struct QueuedDownload: Identifiable {
     var resumedFromSaved = false
     /// The size told by the quality check, when there was one: the bar shows the final size from the start.
     var expectedBytes: Int64? = nil
+    /// An actual resolution offered for this video. Playlist selections are height limits.
+    var exactHeight: Bool? = nil
 
     var title: String { URL(string: url)?.host ?? url }
     var formatLabel: String { audioOnly ? audioFormat.title : videoFormat.title }
@@ -180,6 +182,7 @@ final class DownloadQueue: ObservableObject {
         var preparedFile: DownloadManager.PreparedFile?
         var paused: Bool?        // was on pause when saved
         var section: ClipSection?
+        var exactHeight: Bool?
     }
 
     private static var storeURL: URL {
@@ -212,7 +215,7 @@ final class DownloadQueue: ObservableObject {
                       playlistDone: $0.playlist.flatMap { playlistSucceeded[$0.id] },
                       preparedFile: $0.preparedFile,
                       paused: pausedIDs.contains($0.id) || startPaused.contains($0.id),
-                      section: $0.section)
+                      section: $0.section, exactHeight: $0.exactHeight)
         }
         try JSONEncoder().encode(saved).write(to: url, options: .atomic)
     }
@@ -243,7 +246,7 @@ final class DownloadQueue: ObservableObject {
                                             folder: item.playlistFolder.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? destination)
                            },
                            section: item.section, preparedFile: item.preparedFile,
-                           resumedFromSaved: true)
+                           resumedFromSaved: true, exactHeight: item.exactHeight)
         }
         for item in saved {
             if let id = item.playlistID, let done = item.playlistDone, done > 0 {
@@ -518,7 +521,7 @@ final class DownloadQueue: ObservableObject {
                     url: item.url, destination: item.destination.path, maxHeight: item.maxHeight,
                     audioOnly: item.audioOnly, stripAudio: item.stripAudio,
                     videoFormat: item.videoFormat.rawValue, audioFormat: item.audioFormat.rawValue, name: nil,
-                    section: item.section))
+                    section: item.section, exactHeight: item.exactHeight, playlistLimit: item.playlist != nil))
                 continue
             }
             manager.isRestoredRun = item.resumedFromSaved
@@ -530,7 +533,7 @@ final class DownloadQueue: ObservableObject {
                           videoFormat: item.videoFormat,
                           audioFormat: item.audioFormat,
                           expectedBytes: item.expectedBytes,
-                          section: item.section)
+                          section: item.section, exactHeight: item.exactHeight == true, playlistLimit: item.playlist != nil)
         }
     }
 
@@ -786,8 +789,10 @@ private struct QueueAdder: View {
                 if downloadMode != "audio" {
                     Toggle(tr("без звука"), isOn: $videoNoAudio)
                         .toggleStyle(.checkbox)
-                    Text("·")
-                    QualityPicker(manager: prober, link: link, height: $qualityHeight)
+                    if PlaylistLink.detect(link)?.hasVideo != false {
+                        Text("·")
+                        QualityPicker(manager: prober, stripAudio: videoNoAudio, height: $qualityHeight)
+                    }
                 }
             }
             .frame(minHeight: 20)
@@ -809,7 +814,7 @@ private struct QueueAdder: View {
     /// Like the main window: the qualities are looked up by themselves a moment after the link is pasted.
     private func scheduleQualityCheck() {
         qualityCheckWork?.cancel()
-        guard ContentView.isCheckable(link), PlaylistLink.qualityLimits(for: link) == nil else { return }
+        guard ContentView.isCheckable(link), PlaylistLink.detect(link)?.hasVideo != false else { return }
         let work = DispatchWorkItem {
             guard ContentView.isCheckable(link), prober.availableHeights.isEmpty, !prober.isProbing else { return }
             prober.probeQuality(urlString: link)
@@ -824,7 +829,7 @@ private struct QueueAdder: View {
         playlistNeedsAccess = false
         let audioOnly = downloadMode == "audio"
         if let list = PlaylistLink.detect(url) {
-            PlaylistFlow.start(list, ytDlp: prober.ytDlpPath, maxHeight: prober.selectedHeight(qualityHeight, for: link),
+            PlaylistFlow.start(list, ytDlp: prober.ytDlpPath,
                                audioOnly: audioOnly, stripAudio: videoNoAudio && !audioOnly,
                                destination: URL(fileURLWithPath: destinationPath),
                                hooks: .init(status: { text, isError in if let text { show(text, isError: isError) } else { note = nil } },
@@ -838,11 +843,12 @@ private struct QueueAdder: View {
 
     private func addSingle(_ url: String, audioOnly: Bool) {
         // Before a check the picker only says «Максимально доступное» — honour that, like the main window.
-        let height = prober.selectedHeight(qualityHeight, for: link)
+        let height = prober.selectedHeight(qualityHeight)
         let item = QueuedDownload(url: url, destination: URL(fileURLWithPath: destinationPath), maxHeight: height,
                                   audioOnly: audioOnly, stripAudio: videoNoAudio && !audioOnly,
                                   videoFormat: .current, audioFormat: .current,
-                                  expectedBytes: prober.expectedSize(height: height, audioOnly: audioOnly))
+                                  expectedBytes: prober.expectedSize(height: height, audioOnly: audioOnly, stripAudio: videoNoAudio),
+                                  exactHeight: height != nil)
         if DownloadQueue.shared.isActive(url: url, audioOnly: audioOnly) {
             show(tr("Эта ссылка уже скачивается или стоит в очереди"))
             return

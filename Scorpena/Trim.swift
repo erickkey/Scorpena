@@ -46,6 +46,10 @@ final class TrimPanel {
     static let shared = TrimPanel()
     private var window: NSWindow?
     private var model: TrimModel?
+    var openPreviewFile: URL? {
+        guard let asset = model?.player?.currentItem?.asset as? AVURLAsset, asset.url.isFileURL else { return nil }
+        return asset.url
+    }
     private var closeObserver: NSObjectProtocol?
     private var keyMonitor: Any?
     private var clickMonitor: Any?
@@ -151,6 +155,8 @@ final class TrimModel: ObservableObject {
         let url: String
         let ytDlp: String
         let ffmpeg: String
+        weak var editor: TrimModel?
+        var copyPercent: Double?
         var stream: StreamState = .waiting
         var copy: CopyJob?
         var copyProblem: CopyProblem?
@@ -169,6 +175,7 @@ final class TrimModel: ObservableObject {
 
     /// Cancellation of the temporary download does not cancel network playback.
     private final class CopyJob {
+        let directory = DownloadManager.partialDir.appendingPathComponent("preview-" + UUID().uuidString, isDirectory: true)
         private let lock = NSLock()
         private var stopped = false
         private var process: Process?
@@ -214,6 +221,34 @@ final class TrimModel: ObservableObject {
 
     private(set) var issue: DownloadIssue?
     private var job: LoadJob?
+    // Main-thread ownership: a copy belongs to the main field until the editor adopts it.
+    private static var prefetched: LoadJob?
+    private static weak var editingJob: LoadJob?
+
+    static var protectedPreviewDirectories: Set<String> {
+        let openDirectory = TrimPanel.shared.openPreviewFile?.deletingLastPathComponent()
+        return Set([prefetched?.copy?.directory, editingJob?.copy?.directory, openDirectory]
+            .compactMap { $0?.resolvingSymlinksInPath().path })
+    }
+
+    static func cancelPrefetch() {
+        prefetched?.cancelCopy()
+        prefetched = nil
+    }
+
+    static func prefetch(_ link: String, using manager: DownloadManager) {
+        let url = DownloadManager.normalizedURLString(link)
+        let key = DownloadLink.key(url)
+        if let current = prefetched, DownloadLink.key(current.url) == key { return }
+        cancelPrefetch()
+        if let active = editingJob, DownloadLink.key(active.url) == key { return }
+        guard PreviewCache.lookup(url, markUsed: false) == nil,
+              let ytDlp = manager.ytDlpPath, let ffmpeg = manager.ffmpegPath else { return }
+        let job = LoadJob(url: url, ytDlp: ytDlp, ffmpeg: ffmpeg)
+        prefetched = job
+        loadLocalCopy(for: job)
+    }
+
     private var playingTempDir: URL?
     private var loadedLink = ""
     private var timeObserver: Any?
@@ -279,6 +314,8 @@ final class TrimModel: ObservableObject {
     }
 
     private func cancelLoad() {
+        if Self.editingJob === job { Self.editingJob = nil }
+        job?.editor = nil
         job?.cancelCopy()
         job = nil
         stopWatchingStream()
@@ -287,6 +324,12 @@ final class TrimModel: ObservableObject {
     /// Shows the first seekable preview available. The final clip still uses the chosen quality.
     func load() {
         guard linkIsUsable else { return }
+        if loadedLink == link {
+            switch phase {
+            case .preparing, .ready: return
+            case .empty, .failed: break
+            }
+        }
         let url = DownloadManager.normalizedURLString(link)
         // A video is on the screen already: it stays (dimmed, with «Готовлю просмотр…») until the new one is ready.
         let hadPreview = phase == .ready && player != nil
@@ -298,27 +341,39 @@ final class TrimModel: ObservableObject {
         issue = nil
         loadedLink = link
         manager.resetProbe()
-        // Prepared a short while ago: shown at once.
+        // A usable local copy can open immediately, even when the online format information has expired.
         if let hit = PreviewCache.lookup(url) {
-            manager.probeQuality(urlString: url)
-            title = hit.title
-            show(file: hit.file)
-            return
+            let asset = AVURLAsset(url: hit.file)
+            let seconds = asset.duration.seconds
+            if seconds.isFinite, seconds > 0, asset.isPlayable {
+                manager.probeQuality(urlString: url)
+                title = hit.title
+                show(player: AVPlayer(playerItem: AVPlayerItem(asset: asset)), duration: seconds)
+                return
+            }
         }
         guard let ytDlp = manager.ytDlpPath, let ffmpeg = manager.ffmpegPath else {
             refreshing = false
             phase = .failed(tr("Внутри программы не хватает файлов. Скачай Scorpena заново."), diskAccess: false)
             return
         }
-        let job = LoadJob(url: url, ytDlp: ytDlp, ffmpeg: ffmpeg)
+        let job: LoadJob
+        if let prepared = Self.prefetched, DownloadLink.key(prepared.url) == DownloadLink.key(url) {
+            job = prepared
+            Self.prefetched = nil
+        } else {
+            job = LoadJob(url: url, ytDlp: ytDlp, ffmpeg: ffmpeg)
+        }
         self.job = job
-        if hadPreview { refreshing = true; refreshPercent = nil } else { phase = .preparing(nil) }
+        job.editor = self
+        Self.editingJob = job
+        if hadPreview { refreshing = true; refreshPercent = job.copyPercent } else { phase = .preparing(job.copyPercent) }
 
         // Give the stream a head start. A slow lookup should neither delay the backup download
         // indefinitely nor prevent the stream from being shown when it becomes ready.
         let copyDeadline = DispatchWorkItem { [weak self, weak job] in
             guard let self, let job, self.job === job, job.stream == .waiting else { return }
-            self.loadLocalCopy(for: job)
+            Self.loadLocalCopy(for: job)
         }
         self.copyDeadline = copyDeadline
         DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: copyDeadline)
@@ -350,7 +405,7 @@ final class TrimModel: ObservableObject {
         job.stream = .unavailable
         stopWatchingStream()
         if let problem = job.copyProblem { showCopyProblem(problem) }
-        else { loadLocalCopy(for: job, resuming: position) }
+        else { Self.loadLocalCopy(for: job, resuming: position) }
     }
 
     private func tryStreaming(_ preview: ProgressivePreview, job: LoadJob) {
@@ -414,15 +469,15 @@ final class TrimModel: ObservableObject {
         streamDeadline = nil
     }
 
-    private func loadLocalCopy(for job: LoadJob, resuming position: PlaybackPosition? = nil) {
+    private static func loadLocalCopy(for job: LoadJob, resuming position: PlaybackPosition? = nil) {
         guard job.copy == nil else { return }
         let copy = CopyJob()
         job.copy = copy
-        let dir = DownloadManager.partialDir.appendingPathComponent("preview-" + UUID().uuidString, isDirectory: true)
+        let dir = copy.directory
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let ffmpegDir = (job.ffmpeg as NSString).deletingLastPathComponent
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        DispatchQueue.global(qos: .userInitiated).async {
             defer {
                 if copy.cancelled { try? FileManager.default.removeItem(at: dir) }
             }
@@ -436,8 +491,10 @@ final class TrimModel: ObservableObject {
                 let result = Self.downloadViewingCopy(job: copy, ytDlp: job.ytDlp, ffmpegDir: ffmpegDir, url: job.url, dir: dir,
                                                       cookieArgs: cookieArgs) { percent in
                     DispatchQueue.main.async {
-                        guard let self, self.job === job, job.copy === copy else { return }
-                        if self.refreshing { self.refreshPercent = percent } else { self.phase = .preparing(percent) }
+                        guard job.copy === copy else { return }
+                        job.copyPercent = percent
+                        guard let editor = job.editor else { return }
+                        if editor.refreshing { editor.refreshPercent = percent } else { editor.phase = .preparing(percent) }
                     }
                 }
                 log = result.log
@@ -458,27 +515,33 @@ final class TrimModel: ObservableObject {
             if copy.cancelled { return }
             let seconds = playable.map { AVURLAsset(url: $0).duration.seconds } ?? 0
             DispatchQueue.main.async {
-                guard let self, self.job === job, job.copy === copy else {
+                guard job.copy === copy else {
                     try? FileManager.default.removeItem(at: dir)
                     return
                 }
                 job.copy = nil
+                if prefetched === job { prefetched = nil }
                 if let playable, seconds.isFinite, seconds > 0 {
-                    job.stream = .unavailable
-                    self.stopWatchingStream()
-                    // Kept for a day, so the same link does not have to be prepared again.
+                    // Reopening the link reuses the finished local copy.
                     let stored = PreviewCache.store(file: playable, link: job.url, title: foundTitle)
-                    self.title = foundTitle
-                    self.show(player: AVPlayer(url: stored ?? playable), duration: seconds)
+                    guard let editor = job.editor else {
+                        try? FileManager.default.removeItem(at: dir)
+                        return
+                    }
+                    job.stream = .unavailable
+                    editor.stopWatchingStream()
+                    editor.title = foundTitle
+                    editor.show(player: AVPlayer(url: stored ?? playable), duration: seconds)
                     if stored != nil { try? FileManager.default.removeItem(at: dir) }
-                    else { self.playingTempDir = dir }
+                    else { editor.playingTempDir = dir }
                     if let position {
-                        self.seek(to: position.time)
-                        self.clipEnd = position.clipEnd
-                        if position.wasPlaying { self.player?.play() }
+                        editor.seek(to: position.time)
+                        editor.clipEnd = position.clipEnd
+                        if position.wasPlaying { editor.player?.play() }
                     }
                 } else {
                     try? FileManager.default.removeItem(at: dir)
+                    guard let editor = job.editor else { return }
                     let issue = DownloadIssue.classify(log, link: job.url, canChangeQuality: false)
                     let message = sawAuth
                         ? DownloadManager.authWallMessage(fdaBlocked: safariBlocked, link: job.url)
@@ -486,10 +549,10 @@ final class TrimModel: ObservableObject {
                            ?? tr("Не получилось открыть ролик для просмотра."))
                     let problem = CopyProblem(message: issue?.text ?? message, diskAccess: sawAuth && safariBlocked && issue == nil, issue: issue)
                     if issue == nil && !sawAuth {
-                        DiagnosticReporter.noteDownloadFailure(category: "ошибка предпросмотра", host: URL(string: job.url)?.host, log: log)
+                        DiagnosticReporter.noteDownloadFailure(category: "ошибка предпросмотра", source: job.url, log: log)
                     }
                     job.copyProblem = problem
-                    if job.stream == .unavailable { self.showCopyProblem(problem) }
+                    if job.stream == .unavailable { editor.showCopyProblem(problem) }
                 }
             }
         }
@@ -575,11 +638,6 @@ final class TrimModel: ObservableObject {
         p.waitUntilExit()
         job.didExit()
         return p.terminationStatus == 0 && AVURLAsset(url: out).isPlayable ? out : nil
-    }
-
-    private func show(file: URL) {
-        let item = AVPlayerItem(url: file)
-        show(player: AVPlayer(playerItem: item), duration: item.asset.duration.seconds)
     }
 
     private func show(player: AVPlayer, duration seconds: Double) {
@@ -793,8 +851,8 @@ final class TrimModel: ObservableObject {
 
     /// Puts the marked part into the download queue, with the choices of the main window.
     /// The part of the whole file's size that the marks cover.
-    private func clipExpectedBytes(height: Int?, audioOnly: Bool) -> Int64? {
-        guard total > 0, let whole = manager.expectedSize(height: height, audioOnly: audioOnly) else { return nil }
+    private func clipExpectedBytes(height: Int?, audioOnly: Bool, stripAudio: Bool) -> Int64? {
+        guard total > 0, let whole = manager.expectedSize(height: height, audioOnly: audioOnly, stripAudio: stripAudio) else { return nil }
         return Int64(Double(whole) * (end - start) / total)
     }
 
@@ -802,12 +860,13 @@ final class TrimModel: ObservableObject {
         guard sectionIsValid else { return }
         commitStartText(); commitEndText()      // a time typed a moment ago and not confirmed yet
         guard sectionIsValid else { return }
-        let maxHeight = manager.selectedHeight(qualityHeight, for: link)
+        let maxHeight = manager.selectedHeight(qualityHeight)
         let item = QueuedDownload(url: link, destination: destination, maxHeight: maxHeight,
                                   audioOnly: audioOnly, stripAudio: stripAudio,
                                   videoFormat: .current, audioFormat: .current,
                                   knownTitle: title, section: section,
-                                  expectedBytes: clipExpectedBytes(height: maxHeight, audioOnly: audioOnly))
+                                  expectedBytes: clipExpectedBytes(height: maxHeight, audioOnly: audioOnly, stripAudio: stripAudio),
+                                  exactHeight: maxHeight != nil)
         if DownloadQueue.shared.isActive(url: link, audioOnly: audioOnly, section: section) {
             duplicateNote = true
             queuedNote = tr("Этот отрывок уже скачивается или стоит в очереди")
@@ -1074,7 +1133,7 @@ struct TrimView: View {
                     Toggle(tr("без звука"), isOn: $videoNoAudio)
                         .toggleStyle(.checkbox)
                     Text("·")
-                    QualityPicker(manager: manager, link: model.link, height: $qualityHeight)
+                    QualityPicker(manager: manager, stripAudio: videoNoAudio, height: $qualityHeight)
                 }
             }
             .frame(minHeight: 20)
@@ -1093,8 +1152,8 @@ struct TrimView: View {
         var text = tr("Фрагмент:") + " " + length
         let height = (qualityHeight == 0 || !manager.availableHeights.contains(qualityHeight))
             ? manager.availableHeights.first : qualityHeight
-        let whole: Int64? = downloadMode == "audio" ? manager.approxAudioBytes
-            : height.flatMap { manager.approxSizeByHeight[$0] }
+        let whole: Int64? = downloadMode == "audio" ? (audioFormat == AudioFormat.mp3.rawValue ? manager.approxAudioBytes : nil)
+            : manager.expectedSize(height: height, audioOnly: false, stripAudio: videoNoAudio)
         if let whole, model.total > 0 {
             let part = Int64(Double(whole) * (model.end - model.start) / model.total)
             text += " · ≈ " + ContentView.formatBytes(part) + " (" + tr("весь ролик:") + " " + ContentView.formatBytes(whole) + ")"
@@ -1231,10 +1290,10 @@ private struct TrimTimeline: View {
 struct QualityPicker: View {
     @ObservedObject private var languageSettings = LanguageSettings.shared   // texts below are looked up on every redraw
     @ObservedObject var manager: DownloadManager
-    let link: String
+    let stripAudio: Bool
     @Binding var height: Int
 
-    private var choices: [Int] { PlaylistLink.qualityLimits(for: link) ?? manager.availableHeights }
+    private var choices: [Int] { manager.availableHeights }
 
     var body: some View {
         HStack(spacing: 6) {
@@ -1263,21 +1322,18 @@ struct QualityPicker: View {
     }
 
     private var maxLabel: String {
-        guard PlaylistLink.qualityLimits(for: link) == nil, !manager.availableHeights.isEmpty else { return tr("Максимально доступное") }
-        if let h = manager.availableHeights.first, let bytes = manager.approxSizeByHeight[h] {
+        guard !manager.availableHeights.isEmpty else { return tr("Максимально доступное") }
+        if let bytes = manager.expectedSize(height: nil, audioOnly: false, stripAudio: stripAudio) {
             return trf("Максимальное: %@", "≈ " + ContentView.formatBytes(bytes))
         }
         return tr("Максимальное")
     }
 
     private func menuLabel(_ h: Int) -> String {
-        let name: String
-        switch h {
-        case 2160: name = "2160p (4K)"
-        case 1440: name = "1440p (2K)"
-        default:   name = "\(h)p"
+        let name = "\(h)p"
+        if let bytes = manager.expectedSize(height: h, audioOnly: false, stripAudio: stripAudio) {
+            return "\(name), ≈ " + ContentView.formatBytes(bytes)
         }
-        if PlaylistLink.qualityLimits(for: link) == nil, let bytes = manager.approxSizeByHeight[h] { return "\(name), ≈ " + ContentView.formatBytes(bytes) }
         return name
     }
 }

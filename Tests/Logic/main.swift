@@ -14,6 +14,14 @@ check(ContentView.linkHint("") == nil, "empty link: no hint")
 check(ContentView.linkHint("привет мир")?.text.contains("не ссылка") == true, "garbage: «не ссылка»")
 check(ContentView.linkHint("https://youtube.com/")?.text.contains("конкретное видео или плейлист") == true, "homepage hint")
 check(ContentView.linkHint("https://www.youtube.com/watch?v=jNQXAC9IVRw")?.text.contains("списке") == true, "known site hint")
+check(ContentView.linkHint("https://vkvideo.ru/video-100000000_123456789")?.text == tr("Сайт есть в списке поддерживаемых ✅"),
+      "VK Video links show the supported-site hint")
+check(["WWW.VKVIDEO.RU", "live.vkvideo.ru", "vk.ru", "dzen.ru", "dai.ly"].allSatisfy(SupportedSites.isKnown(host:)),
+      "recognized alternative domains and the www form are covered")
+check(!SupportedSites.isKnown(host: "vkvideo.ru.example.org") && !SupportedSites.isKnown(host: "other-publisher.substack.com"),
+      "a lookalike or an unrelated publisher does not inherit support")
+check(!ContentView.isCheckable("https://vkvideo.ru/") && ContentView.isCheckable("https://vkvideo.ru/video-100000000_123456789"),
+      "the common link check distinguishes the VK Video homepage from a video")
 check(ContentView.linkHint("https://tips.tips/000490838")?.text.contains("Сайта нет в списке") == true, "unknown site hint")
 check(ContentView.isCheckable("https://www.youtube.com/watch?v=jNQXAC9IVRw"), "video link is checkable")
 let historySearch = HistoryItem(url: "https://example.invalid/clip42", title: "Café Москва", audioOnly: false, date: Date())
@@ -37,6 +45,23 @@ check(ContentView.formatBytesParts(0).number == "0", "0 bytes shows 0")
 check(ContentView.formatBytes(674_000) == "674 КБ", "674 KB")
 check(ContentView.progressAmounts(done: 10_000_000, total: 558_000_000) == "10 из 558 МБ", "10 из 558 МБ (unit once)")
 check(!ContentView.progressAmounts(done: 10_000_000, total: 558_000_000).contains("≈"), "no ≈ in the progress line")
+check(ContentView.progressAmounts(done: 10_000_000, total: 558_000_000, estimated: true).contains("≈"),
+      "an estimated total is marked until the streams report their sizes")
+
+let streamSizes = VideoStreamSelection.sizes(formats: [
+    ["vcodec": "none", "acodec": "opus", "filesize": 900_000],
+    ["vcodec": "none", "acodec": "mp4a", "filesize": 600_000],
+    ["vcodec": "av1", "acodec": "none", "height": 1088, "filesize": 8_000_000],
+    ["vcodec": "h264", "acodec": "none", "height": 1088, "filesize": 5_000_000],
+    ["vcodec": "h264", "acodec": "mp4a", "height": 1080, "filesize": 4_000_000, "abr": 80],
+], duration: 100)
+check(streamSizes.heights == [1088, 1080], "the picker keeps real heights, including 1088")
+check(streamSizes.withAudio[1088] == 5_600_000 && streamSizes.withoutAudio[1088] == 5_000_000,
+      "estimates follow the preferred streams and exclude audio when muted")
+check(streamSizes.withAudio[1080] == 4_000_000 && streamSizes.withoutAudio[1080] == 3_000_000,
+      "a file with audio already included does not add another audio stream to the estimate")
+check(VideoStreamSelection.formatSelector(height: 1088, exact: true, stripAudio: false)
+      == "bv*[height=1088]+ba/bv*[height=1088]", "a manual height has no lower-resolution fallback")
 
 // --- clips
 let clip = ClipSection(start: 3, end: 12)
@@ -155,6 +180,69 @@ for language in AppLanguage.allCases {
 }
 check(DownloadIssue.classify("ERROR: Video unavailable", link: "")?.countries.isEmpty == true, "no country guesses")
 check(DownloadIssue.classify("ERROR: [vimeo] Unable to download: HTTP Error 403", link: "https://vimeo.com/1")?.argument == "Vimeo", "a 403 names the origin site")
+
+// Automatic diagnostics must identify the failed entry even when two videos fail in the same way.
+let media403 = "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+func report403(_ page: String) -> (details: String, cause: String) {
+    DiagnosticReporter.downloadFailureReport(category: "403 от сайта", source: page, log: media403)
+}
+let playlistEntry = report403("https://www.youtube.com/watch?v=AbC123xYz_9&list=exampleList&index=2")
+let secondEntry = report403("https://www.youtube.com/watch?v=ZyX987aBc_1&list=exampleList&index=3")
+check(playlistEntry.details.components(separatedBy: "\n") == ["www.youtube.com — 403 от сайта",
+      "https://www.youtube.com/watch?v=AbC123xYz_9", "unable to download video data: HTTP Error 403: Forbidden"],
+      "a 403 report contains the failed video link and the server error")
+check(secondEntry.details.contains("watch?v=ZyX987aBc_1") && secondEntry.cause != playlistEntry.cause,
+      "different playlist entries have independent report limits")
+check(report403("https://youtu.be/AbC123xYz_9?si=example").details.contains("\nhttps://www.youtube.com/watch?v=AbC123xYz_9\n"),
+      "a short link identifies the same video")
+check(report403("https://www.youtube.com/playlist?list=exampleList").details.contains("/playlist?list=exampleList"),
+      "a failure to read the playlist itself keeps its ID")
+let otherSite = report403("https://test:secret@media.example/watch?video_id=CaseSensitive&token=secret#secret")
+check(otherSite.details.contains("\nhttps://media.example/watch?video_id=CaseSensitive\n") && !otherSite.details.contains("secret"),
+      "a non-YouTube report keeps the video ID and omits credentials")
+let sameVideo = report403("https://youtu.be/AbC123xYz_9?si=share-id").cause
+check(playlistEntry.cause == sameVideo, "short and playlist links share one video's limit")
+check(report403("https://media.example/watch?episode=38&utm_source=test").cause == report403("https://media.example/watch?episode=38").cause &&
+      report403("https://media.example/watch?episode=39").cause != report403("https://media.example/watch?episode=38").cause,
+      "site-specific video IDs are distinct and tracking parameters do not reset the cap")
+
+func testReportLimit() {
+    let suite = "Scorpena.test.diagnostic-reports." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let oldKey = "www.youtube.com|403 от сайта|unable to download video data"
+    defaults.set([oldKey: 10.0], forKey: "diagnosticReportSentAt")
+    defaults.set(["старый отчёт": "legacy message"], forKey: "diagnosticPendingReports")
+    var box = DiagnosticReporter.Outbox(from: defaults)
+    check(box.pending.values.contains("legacy message"), "previously queued reports survive the update")
+    box.confirm("старый отчёт", at: 20)
+    for i in 1...4 {
+        box.enqueue(.repeatedFailures, downloadCause: sameVideo, at: 30, message: "attempt \(i)")
+    }
+    check(Set(box.pending.values) == ["attempt 1", "attempt 2", "attempt 3"], "three offline attempts are kept, the fourth is suppressed")
+    box.save(to: defaults)
+    box = DiagnosticReporter.Outbox(from: UserDefaults(suiteName: suite)!)
+    let first = box.pending.first { $0.value == "attempt 2" }!.key
+    box.confirm(first, at: 40)
+    box.enqueue(.repeatedFailures, downloadCause: sameVideo, at: 41, message: "retry while two are still pending")
+    check(Set(box.pending.values) == ["attempt 1", "attempt 3"], "confirmed and pending reports share the same limit")
+    for key in Array(box.pending.keys) { box.confirm(key, at: 50) }
+    box.save(to: defaults)
+    box = DiagnosticReporter.Outbox(from: UserDefaults(suiteName: suite)!)
+    let later: TimeInterval = 10 * 24 * 3600
+    box.enqueue(.repeatedFailures, downloadCause: sameVideo, at: later, message: "after restart")
+    check(box.pending.isEmpty, "delivery acknowledgements persist and the download limit does not expire")
+    let otherError = DiagnosticReporter.downloadFailureReport(category: "не нашёлся формат", source: "https://youtu.be/AbC123xYz_9", log: "")
+    box.enqueue(.repeatedFailures, downloadCause: otherError.cause, at: later, message: "other error")
+    box.enqueue(.repeatedFailures, downloadCause: secondEntry.cause, at: later, message: "other video")
+    check(Set(box.pending.values) == ["other error", "other video"], "both another error and another video can be reported immediately")
+    box.enqueue(.crash, downloadCause: nil, at: later, message: "crash")
+    box.confirm(DiagnosticReporter.Kind.crash.rawValue, at: later)
+    box.enqueue(.crash, downloadCause: nil, at: later + 1, message: "too soon")
+    box.enqueue(.crash, downloadCause: nil, at: later + 21 * 3600, message: "new crash")
+    check(box.pending.values.contains("new crash") && !box.pending.values.contains("too soon"), "system diagnostics keep their original cooldown")
+}
+testReportLimit()
 check(DownloadManager.siteName("https://fakevimeo.com/1") == "fakevimeo.com", "lookalike domains keep their own name")
 check(DownloadIssue.classify("ERROR: [generic] HTTP Error 429: Too Many Requests", link: "")?.text.contains("подождать") == true, "429 asks to wait")
 check(DownloadIssue.classify("[generic] URL could be a direct video link\\nERROR: Postprocessing: No space left on device", link: "")?.text.contains("места на диске") == true, "a disk error takes precedence over media detection")

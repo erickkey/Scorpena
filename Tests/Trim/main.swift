@@ -75,5 +75,48 @@ let afterJump = TrimModel.bufferedRanges(from: [timeRange(43, 51)], duration: 60
 check(afterJump == [0..<30, 43..<51], "a jump outside the loaded half leaves the intervening gap")
 check(TrimModel.bufferedRanges(from: [timeRange(29, 44)], duration: 60, keeping: afterJump) == [0..<51],
       "the gap disappears once the player reports it loaded")
+
+// Hold the media request open across the handoff. The bundled sound supplies a small playable
+// asset, so these checks need neither a network connection nor an installed downloader.
+model.shutdown()
+let root = AppSupport.folder
+let downloader = root.appendingPathComponent("preview-tool")
+let media = URL(fileURLWithPath: "Scorpena/DownloadComplete.mp3")
+try FileManager.default.copyItem(at: media, to: root.appendingPathComponent("sample.mp3"))
+try """
+#!/bin/sh
+case " $* " in
+    *" --no-simulate "*) ;;
+    *) exit 0 ;;
+esac
+for arg in "$@"; do case "$arg" in home:*) dir=${arg#home:} ;; esac; done
+echo start >> "$SCORPENA_SUPPORT_DIR/requests"
+while [ ! -f "$SCORPENA_SUPPORT_DIR/continue" ]; do sleep 0.1; done
+cp "$SCORPENA_SUPPORT_DIR/sample.mp3" "$dir/preview.mp3"
+""".write(to: downloader, atomically: true, encoding: .utf8)
+try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: downloader.path)
+UserDefaults.standard.register(defaults: ["ytDlpPath": downloader.path, "ffmpegPath": "/usr/bin/true"])
+func waitForPreview(_ ready: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(8)
+    while !ready() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.03)) }
+    return ready()
+}
+let requests = root.appendingPathComponent("requests")
+let previewLink = "https://example.invalid/preview-handoff"
+let editor = TrimModel()
+TrimModel.prefetch(previewLink, using: editor.manager)
+check(waitForPreview { FileManager.default.fileExists(atPath: requests.path) }, "preview starts before opening the clip")
+LinkField.clip.text = previewLink
+editor.linkChanged()
+TrimModel.cancelPrefetch()
+editor.load()
+try Data().write(to: root.appendingPathComponent("continue"))
+check(waitForPreview { editor.previewReady }, "the editor finishes the already running preview")
+editor.shutdown()
+let reopened = TrimModel()
+reopened.linkChanged()
+check(reopened.previewReady, "the finished preview opens immediately")
+check(try String(contentsOf: requests) == "start\n", "both openings used one media download")
+reopened.shutdown()
 print(fails == 0 ? "ALL OK" : "FAILURES: \(fails)")
 exit(fails == 0 ? 0 : 1)

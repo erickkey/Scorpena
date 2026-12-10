@@ -52,7 +52,7 @@ Scorpena is a free program for macOS. Just paste a link to a video, and the prog
 
 ## Privacy
 
-The program collects no personal data. Error reports and feedback are sent to the developer only when «Send» is clicked. Anonymous crash reports can be turned off in «Advanced».
+If an error occurs, Scorpena may send a report to the developer. You can turn off reports in “Advanced”. Manual reports and feedback are sent when you click “Send”.
 
 ## Supporting the project
 

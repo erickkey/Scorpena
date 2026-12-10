@@ -82,13 +82,17 @@ let finished = folder.appendingPathComponent("finished.mp4")
 try Data("recent".utf8).write(to: recent)
 try Data("finished".utf8).write(to: finished)
 try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: finished.path)
-guard let batch = Cleanup.stagePartials([part, recent, temp, finished], queue: queue, olderThan: cutoff) else {
+let previewCache = DownloadManager.partialDir.appendingPathComponent(PreviewCache.directoryName, isDirectory: true)
+try fm.createDirectory(at: previewCache, withIntermediateDirectories: true)
+try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: previewCache.path)
+guard let batch = Cleanup.stagePartials([part, recent, temp, finished, previewCache], queue: queue, olderThan: cutoff) else {
     fatalError("the idle queue could not stage the old partial")
 }
 let staged = try fm.contentsOfDirectory(atPath: batch.path)
 check(staged.count == 1 && !fm.fileExists(atPath: part.path), "only the old partial is moved aside")
 check(fm.fileExists(atPath: recent.path) && fm.fileExists(atPath: temp.path), "staging preserves recent partials and the temp directory")
 check(fm.fileExists(atPath: finished.path), "staging leaves completed downloads alone")
+check(fm.fileExists(atPath: previewCache.path), "old completed previews survive partial download cleanup")
 
 // A valid test URL and a local failing executable exercise the queue without contacting a site.
 let next = QueuedDownload(url: "https://example.invalid/next-video", destination: folder, maxHeight: 720,
@@ -137,9 +141,14 @@ write_video() {
 }
 case "$*" in
     *--version*) echo 1.0.0; exit 0 ;;
+    *SCORPENA_PLAYLIST*)
+        printf '%s\\n' 'SCORPENA_PLAYLIST|[{"height":2160,"vcodec":"av1"},{"height":720,"vcodec":"h264"},{"height":720,"vcodec":"h264"}]'
+        printf '%s\\n' 'SCORPENA_PLAYLIST|[{"height":480,"vcodec":"h264"},{"height":1080,"vcodec":"none"},{"height":1440,"vcodec":"av1","has_drm":true}]'
+        exit 0 ;;
     *browser-test*safari*|*safari*browser-test*) echo "ERROR: Operation not permitted: Cookies.binarycookies" >&2; exit 1 ;;
     *chrome*browser-test*) printf 'https://example.invalid/one\\tOne\\tPlaylist\\n'; exit 0 ;;
     *browser-test*) echo "ERROR: Please log in to see this playlist" >&2; exit 1 ;;
+    *playlist-higher-only*) printf 'original 1080p' > "$stage/1920x1080 higher.mkv"; exit $? ;;
     *video-one*|*recovery-video*) write_video "$@"; exit 0 ;;
     *video-two*) if [ -f "$(dirname "$0")/allow-second" ]; then write_video "$@"; exit 0; fi ;;
 esac
@@ -149,7 +158,20 @@ exit 1
 try fakeDownloader.write(to: downloader, atomically: true, encoding: .utf8)
 try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: downloader.path)
 let probe = AppSupport.folder.appendingPathComponent("test-ffmpeg")
-try "#!/bin/sh\necho '  Stream #0:0: Video: h264, yuv420p, 320x180' >&2\nexit 1\n".write(to: probe, atomically: true, encoding: .utf8)
+try """
+#!/bin/sh
+case "$*" in
+    *"-vf scale=-2:"*"min(ih,720)"*)
+        for output do :; done
+        printf 'scaled 1280x720' > "$output"; exit $? ;;
+    *1920x1080*) echo '  Stream #0:0: Video: h264, yuv420p, 1920x1080' >&2 ;;
+    *)
+        size=320x180
+        if [ "$(cat "$3" 2>/dev/null)" = 'scaled 1280x720' ]; then size=1280x720; fi
+        echo "  Stream #0:0: Video: h264, yuv420p, $size" >&2 ;;
+esac
+exit 1
+""".write(to: probe, atomically: true, encoding: .utf8)
 try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: probe.path)
 UserDefaults.standard.register(defaults: ["ytDlpPath": downloader.path, "ffmpegPath": probe.path,
                                          CookiePreflight.orderKey: ["safari", "chrome"]])
@@ -180,21 +202,35 @@ try Data().write(to: AppSupport.folder.appendingPathComponent("allow-second"))
 playlistQueue.retry(failedVideo.id)
 check(playlistQueue.running.map(\.item.url) == [playlistItems[1].url], "retry submits only the failed playlist video")
 check(waitFor { playlistQueue.pendingCount == 0 }, "the failed video succeeds on retry")
+let playlistCommands = try String(contentsOf: AppSupport.folder.appendingPathComponent("downloads.log"))
+check(playlistCommands.split(separator: "\n").last?.contains("--format-sort-force -S height,res,hdr,fps -f bv*+ba/bv*") == true,
+      "maximum quality sorts by resolution before the site's format preferences")
 let retriedPlaylist = history.items.filter { $0.url == mixedURL }
 check(retriedPlaylist.count == 1 && retriedPlaylist.first?.playlistCount == 2,
       "history keeps the first success and adds the retried video to the same playlist entry")
 
 // Quality, identity and destination recovery through the queue, with actual local files.
 let barePlaylist = "https://www.youtube.com/playlist?list=PLtest"
-check(playlistManager.selectedHeight(720, for: barePlaylist) == 720, "a playlist-only URL offers 720p without probing a single video")
+check(playlistManager.selectedHeight(720) == nil, "the single-video picker does not invent an unchecked resolution")
 let list = PlaylistLink(hasVideo: false, listURL: barePlaylist)
 let capQueue = DownloadQueue()
 let timed = "https://www.youtube.com/watch?v=TestClip123&t=308s"
 let short = "https://youtu.be/TestClip123?si=demo"
-let capped = PlaylistFlow.enqueue(("Caps", [.init(url: timed, title: "One"), .init(url: short, title: "One again")], 2),
+let contents = PlaylistLink.Contents(title: "Caps", entries: [.init(url: timed, title: "One"), .init(url: short, title: "One again")], total: 2)
+let quality = PlaylistQualityCheck()
+check(quality.heights.isEmpty, "a playlist initially shows no assumed resolution limits")
+quality.start(contents: contents, ytDlp: downloader.path)
+check(waitFor { !quality.isChecking } && quality.heights == [2160, 720, 480],
+      "playlist limits reflect the checked videos, excluding duplicate, encrypted and non-video formats")
+let capped = PlaylistFlow.enqueue(contents,
                                   list: list, maxHeight: 720, audioOnly: false, stripAudio: false, destination: folder,
                                   queue: capQueue)
 check(capped == 1 && (capQueue.items + capQueue.running.map(\.item)).map(\.maxHeight) == [720], "playlist requests retain the selected height and skip repeats within a batch")
+check((capQueue.items + capQueue.running.map(\.item)).first?.exactHeight != true,
+      "a playlist uses the chosen resolution as an upper limit")
+let cappedSelector = VideoStreamSelection.formatSelector(height: 720, exact: false, stripAudio: false, playlistLimit: true)
+check(cappedSelector.hasPrefix("bv*[height<=720]+ba/bv*[height<=720]/wv*[height>720]+ba"),
+      "a playlist prefers the highest source within its limit and then the smallest available source above it")
 check(capQueue.isActive(url: short, audioOnly: false), "another form of the video URL is already active")
 check(!capQueue.isActive(url: short, audioOnly: true) && !capQueue.isActive(url: short, audioOnly: false, section: ClipSection(start: 1, end: 9)),
       "audio and individual clips stay independent")
@@ -225,7 +261,8 @@ check((try? Data(contentsOf: ready)) == payload && playlistManager.lastDownloade
 check(!history.items.contains { $0.url == recoveryLink } && !playlistQueue.canRemovePartials, "history and cleanup wait for a real delivery")
 let logURL = AppSupport.folder.appendingPathComponent("downloads.log")
 let beforeRecovery = try String(contentsOf: logURL)
-check(beforeRecovery.split(separator: "\n").last?.contains("bv*[height<=720]+ba/b[height<=720]/bv*[height<=?720]+ba/b[height<=?720]/bv*[height<=?720] -S") == true, "the actual downloader command caps every fallback")
+check(beforeRecovery.split(separator: "\n").last?.contains("-f bv*[height<=720]+ba/b[height<=720]/bv*[height<=?720]+ba/b[height<=?720]/bv*[height<=?720] ") == true,
+      "the actual downloader command caps every fallback for an older saved limit")
 playlistManager.savePreparedFile(to: invalidFolder)
 check(playlistManager.needsFolder && fm.fileExists(atPath: ready.path), "a second failed move leaves the file available")
 let anotherQueue = DownloadQueue()
@@ -250,3 +287,14 @@ check(history.existingFile(url: short, settingsKey: "fixture-video")?.path == re
 check(history.existingFile(url: short, settingsKey: "fixture-other-format") == nil, "different settings can still be downloaded")
 history.record(url: short, audioOnly: false, ytDlp: nil, cookieArgs: [], filePath: recovered.path, settingsKey: "fixture-video")
 check(history.items.filter { DownloadLink.key($0.url) == DownloadLink.key(timed) }.count == 1, "re-downloading through a link variant updates the same history entry")
+
+let higherOnly = QueuedDownload(url: "https://example.invalid/playlist-higher-only", destination: newFolder,
+                                maxHeight: 720, audioOnly: false, stripAudio: false, videoFormat: .mkv,
+                                audioFormat: .mp3, playlist: playlist)
+anotherQueue.submit(higherOnly)
+check(waitFor { anotherQueue.pendingCount == 0 }, "a playlist handles a video with only a higher resolution")
+let scaledFile = newFolder.appendingPathComponent("1280x720 higher.mkv")
+check((try? String(contentsOf: scaledFile)) == "scaled 1280x720",
+      "the playlist delivers the resized video and names it with its final resolution")
+check(!fm.fileExists(atPath: newFolder.appendingPathComponent("1920x1080 higher.mkv").path),
+      "the larger source is not delivered alongside the requested file")

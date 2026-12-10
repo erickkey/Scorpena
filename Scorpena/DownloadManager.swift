@@ -33,7 +33,7 @@ final class DownloadManager: ObservableObject {
 
     private enum Job {
         case download
-        case transcode(reencode: Bool, resizing: Bool)
+        case transcode(reencode: Bool, resizing: Bool, hdr: Bool)
 
         var label: String {
             switch self {
@@ -88,6 +88,7 @@ final class DownloadManager: ObservableObject {
     @Published private(set) var probedDuration: Double?                  // seconds, from the quality check
     @Published private(set) var availableHeights: [Int] = []      // sorted high → low
     @Published private(set) var approxSizeByHeight: [Int: Int64] = [:]   // bytes, video+audio combined
+    @Published private(set) var silentSizeByHeight: [Int: Int64] = [:]
     @Published private(set) var approxAudioBytes: Int64?                 // bytes, mp3 320kbps estimate
 
     /// True while downloading a fragmented (DASH/HLS) stream.
@@ -139,6 +140,9 @@ final class DownloadManager: ObservableObject {
     private(set) var issue: DownloadIssue?
     private var lastAuthReason = ""
     private var pendingMaxHeight: Int?
+    private var pendingExactHeight = false
+    private var pendingPlaylistLimit = false
+    private var sourceAdvertisesHDR = false
     private var pendingAudioOnly = false
     private var pendingStripAudio = false
     private var pendingVideoFormat: VideoFormat = .mp4
@@ -327,7 +331,7 @@ final class DownloadManager: ObservableObject {
               stripAudio: saved.stripAudio,
               videoFormat: VideoFormat(rawValue: saved.videoFormat) ?? .mp4,
               audioFormat: AudioFormat(rawValue: saved.audioFormat) ?? .mp3,
-              section: saved.section)
+              section: saved.section, exactHeight: saved.exactHeight == true, playlistLimit: saved.playlistLimit == true)
     }
 
     // MARK: Quality probe
@@ -348,13 +352,14 @@ final class DownloadManager: ObservableObject {
             probedTitle = nil
             availableHeights = []
             approxSizeByHeight = [:]
+            silentSizeByHeight = [:]
             approxAudioBytes = nil
             probedDuration = nil
         }
     }
 
-    func selectedHeight(_ height: Int, for link: String) -> Int? {
-        (PlaylistLink.qualityLimits(for: link) ?? availableHeights).contains(height) && height > 0 ? height : nil
+    func selectedHeight(_ height: Int) -> Int? {
+        availableHeights.contains(height) && height > 0 ? height : nil
     }
 
     /// Asks yt-dlp which resolutions this URL actually has, and publishes them.
@@ -384,6 +389,7 @@ final class DownloadManager: ObservableObject {
             probedTitle = known.title
             availableHeights = known.heights
             approxSizeByHeight = Dictionary(uniqueKeysWithValues: known.sizes.compactMap { pair in Int(pair.key).map { ($0, pair.value) } })
+            silentSizeByHeight = Dictionary(uniqueKeysWithValues: (known.silentSizes ?? [:]).compactMap { pair in Int(pair.key).map { ($0, pair.value) } })
             approxAudioBytes = known.duration.map { Int64($0 * 40_000) }
             probedDuration = known.duration
             // A playing URL can expire; only the quality information is cached.
@@ -397,6 +403,7 @@ final class DownloadManager: ObservableObject {
             probedTitle = nil
             availableHeights = []
             approxSizeByHeight = [:]
+            silentSizeByHeight = [:]
             approxAudioBytes = nil
             probedDuration = nil
         }
@@ -420,13 +427,15 @@ final class DownloadManager: ObservableObject {
                 self.probeTimer?.invalidate()
                 self.probeTimer = nil
                 self.isProbing = false
-                if let (title, heights, sizes, duration) = result, !heights.isEmpty {
+                if let (title, sizes, duration) = result, !sizes.heights.isEmpty {
                     self.probedTitle = title
-                    self.availableHeights = heights
-                    self.approxSizeByHeight = sizes
+                    self.availableHeights = sizes.heights
+                    self.approxSizeByHeight = sizes.withAudio
+                    self.silentSizeByHeight = sizes.withoutAudio
                     self.approxAudioBytes = duration.map { Int64($0 * 40_000) }   // 320 kbps ≈ 40 KB/s
                     self.probedDuration = duration
-                    ProbeCache.store(url, title: title, heights: heights, sizes: sizes, duration: duration)
+                    ProbeCache.store(url, title: title, heights: sizes.heights, sizes: sizes.withAudio,
+                                     duration: duration, silentSizes: sizes.withoutAudio)
                 }
                 onPreview?(outcome.preview)
             }
@@ -482,10 +491,11 @@ final class DownloadManager: ObservableObject {
     }
 
     private static func runProbe(ytDlp: String, url: String, cookieArgs: [String], outcome: ProbeOutcome? = nil)
-        -> (title: String, heights: [Int], sizeByHeight: [Int: Int64], duration: Double?)? {
+        -> (title: String, sizes: VideoStreamSelection.Sizes, duration: Double?)? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: ytDlp)
-        p.arguments = ["-J", "--no-warnings", "--no-playlist", "--no-progress"] + jsRuntimeArgs() + cookieArgs + [url]
+        p.arguments = ["-J", "--no-warnings", "--no-playlist", "--no-progress"] + VideoStreamSelection.sortArguments
+            + jsRuntimeArgs() + cookieArgs + [url]
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = toolSearchPath(ytDlp: ytDlp)
         p.environment = env
@@ -519,32 +529,8 @@ final class DownloadManager: ObservableObject {
         if cookieArgs.isEmpty, let outcome, outcome.wantsPreview {
             outcome.preview = ProgressivePreview.select(from: json, title: title)
         }
-        var heights = Set<Int>()
-        var videoSizeByHeight: [Int: Int64] = [:]
-        var bestAudioSize: Int64 = 0
-        for f in (json["formats"] as? [[String: Any]]) ?? [] {
-            let vcodec = f["vcodec"] as? String
-            let acodec = f["acodec"] as? String
-            let size = int64(f["filesize"]) ?? int64(f["filesize_approx"])
-            if let v = vcodec, v != "none", let h = f["height"] as? Int, h > 0 {
-                let rh = roundedHeight(h)
-                heights.insert(rh)
-                if let size, size > (videoSizeByHeight[rh] ?? 0) {
-                    videoSizeByHeight[rh] = size
-                }
-            }
-            if let a = acodec, a != "none", vcodec == nil || vcodec == "none", let size, size > bestAudioSize {
-                bestAudioSize = size
-            }
-        }
-        if let h = json["height"] as? Int, h > 0 { heights.insert(roundedHeight(h)) }
-
-        var sizeByHeight: [Int: Int64] = [:]
-        for h in heights {
-            if let v = videoSizeByHeight[h] { sizeByHeight[h] = v + bestAudioSize }
-        }
         let duration = (json["duration"] as? NSNumber)?.doubleValue
-        return (title, heights.sorted(by: >), sizeByHeight, duration)
+        return (title, VideoStreamSelection.sizes(formats: json["formats"] as? [[String: Any]] ?? [json], duration: duration), duration)
     }
 
     private final class ProbeErrors { var data = Data() }
@@ -563,16 +549,6 @@ final class DownloadManager: ObservableObject {
             line.contains("cookie") && (line.contains("operation not permitted") || line.contains("permission denied")
                 || line.contains("could not find") || line.contains("could not copy") || line.contains("failed to load"))
         }
-    }
-
-    private static func int64(_ any: Any?) -> Int64? {
-        (any as? NSNumber)?.int64Value
-    }
-
-    /// Snap odd heights (e.g. 1088, 362) to the familiar rung.
-    private static func roundedHeight(_ h: Int) -> Int {
-        let rungs = [4320, 2160, 1440, 1080, 720, 480, 360, 240, 144]
-        return rungs.min(by: { abs($0 - h) < abs($1 - h) }) ?? h
     }
 
     // MARK: Updating the bundled yt-dlp
@@ -708,7 +684,9 @@ final class DownloadManager: ObservableObject {
                videoFormat: VideoFormat = .current,
                audioFormat: AudioFormat = .current,
                expectedBytes: Int64? = nil,
-               section: ClipSection? = nil) {
+               section: ClipSection? = nil,
+               exactHeight: Bool = false,
+               playlistLimit: Bool = false) {
 
         guard !isRunning, !needsFolder else { return }
         preparedFile = nil
@@ -731,6 +709,8 @@ final class DownloadManager: ObservableObject {
 
         pendingURL = url
         pendingMaxHeight = maxHeight
+        pendingExactHeight = exactHeight
+        pendingPlaylistLimit = playlistLimit
         pendingAudioOnly = audioOnly
         pendingStripAudio = stripAudio
         pendingVideoFormat = videoFormat
@@ -742,7 +722,7 @@ final class DownloadManager: ObservableObject {
         let request = UnfinishedDownload(url: url, destination: destination.path, maxHeight: maxHeight,
                                          audioOnly: audioOnly, stripAudio: stripAudio,
                                          videoFormat: videoFormat.rawValue, audioFormat: audioFormat.rawValue,
-                                         name: nil, section: section)
+                                         name: nil, section: section, exactHeight: exactHeight, playlistLimit: playlistLimit)
         lastRequest = request
         if tracksUnfinished { request.save() }
         downloadStartTime = Date()
@@ -801,9 +781,9 @@ final class DownloadManager: ObservableObject {
 
         let source = cookieQueue.removeFirst()
         currentCookieSource = source
+        sourceAdvertisesHDR = false
 
         let ffmpegDir = (ffmpeg as NSString).deletingLastPathComponent
-        let heightFilter = pendingMaxHeight.map { "[height<=\($0)]" } ?? ""
 
         // Finished file → hidden staging folder; intermediate files → shared hidden
         // "temp" folder (so a paused or interrupted download carries on from there).
@@ -844,53 +824,15 @@ final class DownloadManager: ObservableObject {
             // «Название (Scorpena video downloader).mp3»
             arguments += outputArgs("%(title)s\(clipTag) (Scorpena video downloader).%(ext)s")
         } else {
-            var formatSpec: String
-            let sortSpec: String
-            if pendingVideoFormat == .webm {
-                // WebM: take the site's own WebM streams (VP9/AV1 + Opus) when it has
-                // them; anything else is re-encoded into WebM afterwards.
-                let hf = heightFilter
-                formatSpec = pendingStripAudio
-                    ? "bv*[ext=webm]\(hf)/bv*\(hf)/b\(hf)"
-                    : "bv*[ext=webm]\(hf)+ba[ext=webm]/bv*\(hf)+ba/b\(hf)"
-                sortSpec = "res,vcodec:vp9,br"
-            } else if pendingVideoFormat == .mkv {
-                // MKV holds anything: the best streams the site has, no H.264 preference.
-                let hf = heightFilter
-                formatSpec = pendingStripAudio
-                    ? (pendingMaxHeight != nil ? "bv*\(hf)/b\(hf)" : "bv*/b")
-                    : (pendingMaxHeight != nil ? "bv*\(hf)+ba/b\(hf)" : "bv*+ba/b")
-                sortSpec = "res,br"
-            } else if pendingStripAudio {
-                // Video only, no audio track at all.
-                formatSpec = pendingMaxHeight != nil
-                    ? "bv*\(heightFilter)/b\(heightFilter)"
-                    : "bv*[vcodec^=avc1]/b[vcodec^=avc1]/bv*"
-                sortSpec = pendingMaxHeight != nil ? "res,vcodec:h264,ext:mp4,br" : "vcodec:h264,res,ext:mp4,br"
-            } else if pendingMaxHeight != nil {
-                // Explicit height chosen → take the highest available at/below it,
-                // even if that means a VP9/AV1 pick that gets transcoded afterwards.
-                formatSpec = "bv*\(heightFilter)+ba/b\(heightFilter)"
-                sortSpec = "res,vcodec:h264,ext:mp4,br"
-            } else {
-                // "Максимальное" → best ready-made H.264 (fast, no re-encode);
-                // only fall back to VP9/AV1 if the site has no H.264 at all.
-                formatSpec = "bv*[vcodec^=avc1]+ba/b[vcodec^=avc1]/bv*+ba/b"
-                sortSpec = "vcodec:h264,res,ext:mp4,br"
-            }
-            if let limit = pendingMaxHeight {
-                // Prefer a matching advertised format. Direct media links often omit dimensions.
-                let filter = "[height<=?\(limit)]"
-                if !pendingStripAudio { formatSpec += "/bv*\(filter)+ba/b\(filter)" }
-                formatSpec += "/bv*\(filter)"
-            }
-            arguments += ["-f", formatSpec, "-S", sortSpec]
-            switch pendingVideoFormat {
-            case .mp4:  arguments += ["--merge-output-format", "mp4", "--remux-video", "mp4"]
-            case .mov:  arguments += ["--merge-output-format", "mov", "--remux-video", "mov"]
-            case .mkv:  arguments += ["--merge-output-format", "mkv", "--remux-video", "mkv"]
-            case .webm: arguments += ["--merge-output-format", "webm", "--recode-video", "webm"]
-            }
+            let selector = VideoStreamSelection.formatSelector(height: pendingMaxHeight, exact: pendingExactHeight,
+                                                              stripAudio: pendingStripAudio, playlistLimit: pendingPlaylistLimit)
+            arguments += VideoStreamSelection.sortArguments + ["-f", selector]
+            arguments += ["--print", "before_dl:SCORPENA_RANGE|%(dynamic_range)s"]
+            // Defer conversion until FFmpeg has inspected the downloaded video and its color metadata.
+            let mergeFormat = pendingSection != nil || pendingVideoFormat == .mkv ? "mkv"
+                : (pendingVideoFormat == .webm ? "webm/mkv" : "mp4/mkv")
+            let remuxFormat = pendingVideoFormat == .mkv ? "mkv" : "mp4>mp4/mov>mov/webm>webm/mkv"
+            arguments += ["--merge-output-format", mergeFormat, "--remux-video", remuxFormat]
             // «1920x1080 Название (Scorpena video downloader).mp4»
             arguments += outputArgs("%(width&{}x|)s%(height&{} |)s%(title)s\(clipTag) (Scorpena video downloader).%(ext)s")
         }
@@ -1065,14 +1007,10 @@ final class DownloadManager: ObservableObject {
         return value * factor
     }
 
-    /// The whole file's size, as far as it can be told from the streams seen so far: exact when every
-    /// stream has reported, otherwise a guess from the first (the sound is a small part of a video).
-    /// The whole file's size, only when it is certain: told by the quality check, or reported by the
-    /// site for every stream. Otherwise nil — then only what has come down is shown, never a guess.
+    /// Confirmed size of the streams being downloaded, as reported by the downloader.
     private var knownTotalBytes: Double? {
         let n = max(1, streamsExpected)
         let known = streamSizes.filter { $0 > 0 }
-        if let expected = expectedBytes, expected > 0, known.reduce(0, +) <= expected * 1.05 { return expected }
         guard known.count >= n, !streamApprox.contains(true) else { return nil }
         return known.reduce(0, +)
     }
@@ -1093,11 +1031,11 @@ final class DownloadManager: ObservableObject {
     }
 
     /// The size the quality check found for these choices (video and sound together), if it ran.
-    func expectedSize(height: Int?, audioOnly: Bool) -> Int64? {
+    func expectedSize(height: Int?, audioOnly: Bool, stripAudio: Bool = false) -> Int64? {
         // Sound only: what comes down is the site's own audio, not the finished mp3 — no guess of the final size.
         if audioOnly { return nil }
         guard let h = height ?? availableHeights.first else { return nil }
-        return approxSizeByHeight[h]
+        return stripAudio ? silentSizeByHeight[h] : approxSizeByHeight[h]
     }
 
     private static let fragmentRegex = try! NSRegularExpression(pattern: #"\(frag (\d+)/(\d+)\)"#)
@@ -1119,7 +1057,7 @@ final class DownloadManager: ObservableObject {
             slowFragmentedSite = true
         }
 
-        if case .transcode(let reencode, _) = currentJob {
+        if case .transcode(let reencode, _, _) = currentJob {
             if let t = Self.parseFFmpegTime(line), let total = transcodeDuration, total > 0 {
                 transcodeFraction = min(t / total, 1)
                 progress = max(progress, 0.9 + 0.1 * transcodeFraction)
@@ -1127,6 +1065,11 @@ final class DownloadManager: ObservableObject {
             if reencode {
                 statusLine = transcodeFraction > 0.01 ? trf("Перекодирую видео… %d%%", Int(transcodeFraction * 100)) : tr("Перекодирую видео…")
             }
+            return
+        }
+        if line.hasPrefix("SCORPENA_RANGE|") {
+            let range = line.dropFirst("SCORPENA_RANGE|".count).uppercased()
+            sourceAdvertisesHDR = range.hasPrefix("HDR") || range == "HLG" || range == "DV"
             return
         }
 
@@ -1182,9 +1125,11 @@ final class DownloadManager: ObservableObject {
             let finishedStreams = streamSizes.prefix(max(0, streamIndex)).reduce(0, +)
             let current = (streamIndex >= 0 && streamIndex < streamSizes.count)
                 ? streamSizes[streamIndex] * min(max(streamPercent / 100, 0), 1) : 0
-            // «100 МБ из 558 МБ» when the whole size is certain, otherwise just «100 МБ».
+            // Mark the estimate from the picker until the streams report their actual sizes.
             // The amount moves in steps (5 МБ for a big file, finer for a small one) — numbers flickering by are tiring to look at.
-            let total = knownTotalBytes
+            let confirmedTotal = knownTotalBytes
+            let estimate = expectedBytes.flatMap { $0 > finishedStreams + current ? $0 : nil }
+            let total = confirmedTotal ?? estimate
             let step: Double = total.map { max(100_000, min(5_000_000, ($0 / 20 / 100_000).rounded() * 100_000)) } ?? 5_000_000
             var done = finishedStreams + current
             // Keep the first bytes visible, and show small files at their displayed precision.
@@ -1195,7 +1140,7 @@ final class DownloadManager: ObservableObject {
             }
             if done > 0 || total != nil {
                 if let total {
-                    s += " · " + ContentView.progressAmounts(done: Int64(done), total: Int64(total))
+                    s += " · " + ContentView.progressAmounts(done: Int64(done), total: Int64(total), estimated: confirmedTotal == nil)
                 } else {
                     s += " · " + ContentView.formatBytes(Int64(done))
                 }
@@ -1364,13 +1309,28 @@ final class DownloadManager: ObservableObject {
                 if pendingAudioOnly {
                     markVideoFinished(trf("Готово ✅ (%@)", pendingAudioFormat.resultName),
                                       file: newestDownloadedFile(extensions: pendingAudioFormat.fileExtensions))
-                } else if pendingMaxHeight != nil || pendingVideoFormat.convertsToH264 || pendingStripAudio {
+                } else if pendingMaxHeight != nil || pendingVideoFormat != .mkv || pendingStripAudio || sourceAdvertisesHDR {
                     checkCodecThenFinish()
                 } else {
                     markVideoFinished(tr("Готово ✅"), file: newestDownloadedFile(extensions: VideoFormat.fileExtensions))
                 }
-            case .transcode:
-                finalizeTranscode(ok: true)
+            case .transcode(_, let resizing, let hdr):
+                if hdr || resizing, let ffmpeg = ffmpegPath, let output = transcodeOutput {
+                    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                        let info = Self.probeVideo(at: output, ffmpeg: ffmpeg)
+                        DispatchQueue.main.async {
+                            guard let self, self.isRunning, self.transcodeOutput == output else { return }
+                            if resizing, self.pendingPlaylistLimit, let limit = self.pendingMaxHeight,
+                               info.height.map({ $0 <= limit }) != true {
+                                self.finalizeTranscode(ok: false)
+                                return
+                            }
+                            self.finalizeTranscode(ok: !hdr || info.isHDR, outputInfo: info)
+                        }
+                    }
+                } else {
+                    finalizeTranscode(ok: true)
+                }
             }
             return
         }
@@ -1446,7 +1406,7 @@ final class DownloadManager: ObservableObject {
                 }
                 DiagnosticReporter.noteDownloadFailure(
                     category: "требуется вход / проверка на бота",
-                    host: URL(string: pendingURL)?.host, log: log)
+                    source: pendingURL, log: log)
                 let onYouTube = Self.isYouTubeLink(pendingURL)
                 let l = lastAuthReason
                 phase = .failed(onYouTube && Self.isYouTubeNoFormats(l) ? Self.siteRefusedMessage(pendingURL)
@@ -1460,7 +1420,7 @@ final class DownloadManager: ObservableObject {
                 issue = diagnosis
                 if let category = Self.breakageCategory(in: attemptLog) {
                     DiagnosticReporter.noteDownloadFailure(
-                        category: category, host: URL(string: pendingURL)?.host, log: log)
+                        category: category, source: pendingURL, log: log)
                 }
                 phase = .failed(diagnosis.text)
                 statusLine = tr("Ошибка")
@@ -1470,7 +1430,7 @@ final class DownloadManager: ObservableObject {
 
         if case .download = job {
             DiagnosticReporter.noteDownloadFailure(
-                category: "неизвестная ошибка", host: URL(string: pendingURL)?.host, log: log)
+                category: "неизвестная ошибка", source: pendingURL, log: log)
         }
         phase = .failed(isRestoredRun
             ? tr("Не получилось продолжить загрузку. Попробуй ещё раз.")
@@ -1592,6 +1552,7 @@ final class DownloadManager: ObservableObject {
     func restorePreparedFile(_ prepared: PreparedFile, item: QueuedDownload) {
         pendingURL = item.url
         pendingMaxHeight = item.maxHeight
+        pendingExactHeight = item.exactHeight == true
         pendingAudioOnly = item.audioOnly
         pendingStripAudio = item.stripAudio
         pendingVideoFormat = item.videoFormat
@@ -1649,7 +1610,7 @@ final class DownloadManager: ObservableObject {
             let key = QueuedDownload(url: pendingURL, destination: lastDestination ?? URL(fileURLWithPath: NSHomeDirectory()),
                                      maxHeight: pendingMaxHeight, audioOnly: pendingAudioOnly, stripAudio: pendingStripAudio,
                                      videoFormat: pendingVideoFormat, audioFormat: pendingAudioFormat,
-                                     section: pendingSection).settingsKey
+                                     section: pendingSection, exactHeight: pendingExactHeight).settingsKey
             DownloadHistory.shared.record(url: pendingURL, audioOnly: pendingAudioOnly,
                                           ytDlp: ytDlpPath, cookieArgs: currentCookieSource.ytDlpArgs,
                                           filePath: file.path, settingsKey: key,
@@ -1660,7 +1621,7 @@ final class DownloadManager: ObservableObject {
             statusLine = tr("Скачано, но не в H.264")
             issue = problem
             phase = .failed(problem.text)
-            DiagnosticReporter.noteDownloadFailure(category: "конвертация H.264", host: nil, log: "")
+            DiagnosticReporter.noteDownloadFailure(category: "конвертация H.264", source: pendingURL, log: "")
         } else {
             phase = .finished
             playChime()
@@ -1708,14 +1669,42 @@ final class DownloadManager: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, self.isRunning, self.stagingDir == staging else { return }
                 let codec = info.codec?.lowercased()
+                if self.pendingExactHeight, let expected = self.pendingMaxHeight,
+                   info.height != expected, info.codedHeight != expected {
+                    let problem = DownloadIssue("Не нашёлся формат под выбранное качество. Попробуй «Максимальное».")
+                    self.issue = problem
+                    self.statusLine = tr("Ошибка")
+                    self.phase = .failed(problem.text)
+                    return
+                }
                 let resizeLimit: Int? = self.pendingMaxHeight.flatMap { limit in
+                    if self.pendingExactHeight { return nil }
                     if let height = info.height, height <= limit { return nil }
                     return limit
                 }
-                let convertCodec = self.pendingVideoFormat.convertsToH264 && codec != nil && codec != "h264" && codec != "avc1"
+                let changeContainer = file.pathExtension.lowercased() != self.pendingVideoFormat.rawValue
+                let convertCodec: Bool
+                switch self.pendingVideoFormat {
+                case .mkv: convertCodec = false
+                case .webm: convertCodec = codec.map { !["av1", "vp9", "vp8"].contains($0) } ?? changeContainer
+                case .mp4, .mov:
+                    if info.isHDR {
+                        let supported = self.pendingVideoFormat == .mp4 ? ["hevc", "av1", "vp9"] : ["hevc"]
+                        convertCodec = codec.map { !supported.contains($0) } ?? changeContainer
+                    } else {
+                        convertCodec = codec.map { $0 != "h264" && $0 != "avc1" } ?? changeContainer
+                    }
+                }
                 let reencode = resizeLimit != nil || convertCodec
-                if reencode || (self.pendingStripAudio && info.hasAudio != false) {
-                    self.startTranscode(input: file, ffmpeg: ffmpeg, duration: info.duration, reencode: reencode, resizeLimit: resizeLimit)
+                if (self.sourceAdvertisesHDR && !info.isHDR) || (info.dolbyVision && info.hdr == nil && reencode) {
+                    let problem = DownloadIssue("Не получилось преобразовать видео")
+                    self.issue = problem
+                    self.statusLine = tr("Ошибка")
+                    self.phase = .failed(problem.text)
+                    return
+                }
+                if reencode || changeContainer || (self.pendingStripAudio && (info.audioCodec != nil || codec == nil)) {
+                    self.startTranscode(input: file, ffmpeg: ffmpeg, info: info, reencode: reencode, resizeLimit: resizeLimit)
                 } else {
                     self.markVideoFinished(tr("Готово ✅"), file: file)
                 }
@@ -1723,45 +1712,65 @@ final class DownloadManager: ObservableObject {
         }
     }
 
-    private func startTranscode(input: URL, ffmpeg: String, duration: Double?, reencode: Bool, resizeLimit: Int?) {
+    private func startTranscode(input: URL, ffmpeg: String, info: VideoInfo, reencode: Bool, resizeLimit: Int?) {
         let output = input.deletingLastPathComponent()
-            .appendingPathComponent(UUID().uuidString).appendingPathExtension(input.pathExtension)
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension(pendingVideoFormat.rawValue)
         transcodeInput = input
         transcodeOutput = output
-        transcodeDuration = duration
+        transcodeDuration = info.duration
         transcodeFraction = 0
 
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "\((ffmpeg as NSString).deletingLastPathComponent):/usr/bin:/bin"
 
         var args = ["-y", "-hide_banner", "-loglevel", "info", "-i", input.path, "-map", "0:v:0"]
+        // H.264 and HEVC with 4:2:0 chroma need even dimensions. A playlist may
+        // offer an odd source height, so preserve that exact limit using 4:4:4.
+        let oddHeight = pendingPlaylistLimit && resizeLimit.map { !$0.isMultiple(of: 2) } == true
         if let limit = resizeLimit {
-            args += ["-vf", "scale=-2:'max(2,trunc(min(ih,\(limit))/2)*2)'"]
+            let height = oddHeight ? "min(ih,\(limit))" : "max(2,trunc(min(ih,\(limit))/2)*2)"
+            args += ["-vf", "scale=-2:'\(height)'"]
         }
         if !reencode {
             args += ["-c:v", "copy"]
         } else if pendingVideoFormat == .webm {
             args += ["-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0", "-cpu-used", "4"]
+        } else if let hdr = info.hdr {
+            args += ["-c:v", "libx265", "-preset", "fast", "-crf", "20"]
+            if hdr.transfer == "smpte2084" { args += ["-x265-params", "hdr10=1:repeat-headers=1"] }
         } else {
-            args += ["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p"]
+            args += ["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", oddHeight ? "yuv444p" : "yuv420p"]
+        }
+        if reencode, let hdr = info.hdr {
+            args += ["-pix_fmt", oddHeight ? "yuv444p10le" : "yuv420p10le", "-color_range", hdr.range,
+                     "-colorspace", hdr.matrix, "-color_primaries", hdr.primaries, "-color_trc", hdr.transfer]
         }
         if pendingStripAudio {
             args += ["-an"]
         } else {
             args += ["-map", "0:a:0?"]
-            args += pendingVideoFormat.convertsToH264 ? ["-c:a", "aac", "-b:a", "192k"] : ["-c:a", "copy"]
+            if pendingVideoFormat == .webm, let audio = info.audioCodec, !["opus", "vorbis"].contains(audio) {
+                args += ["-c:a", "libopus"]
+            } else if pendingVideoFormat.convertsToH264, let audio = info.audioCodec, audio != "aac" {
+                args += ["-c:a", "aac", "-b:a", "192k"]
+            } else {
+                args += ["-c:a", "copy"]
+            }
         }
-        if pendingVideoFormat.convertsToH264 { args += ["-movflags", "+faststart"] }
+        if pendingVideoFormat.convertsToH264 {
+            args += ["-movflags", "+faststart"]
+            if info.isHDR, info.codec == "hevc" || reencode { args += ["-tag:v", "hvc1"] }
+        }
         run(executableURL: URL(fileURLWithPath: ffmpeg),
             arguments: args + [output.path],
             environment: env,
-            job: .transcode(reencode: reencode, resizing: resizeLimit != nil),
+            job: .transcode(reencode: reencode, resizing: resizeLimit != nil, hdr: info.isHDR),
             startStatus: reencode ? tr("Перекодирую видео…") : tr("Сохраняю файл…"),
             resetLog: false)
     }
 
-    private func finalizeTranscode(ok: Bool) {
-        guard case .transcode(let reencode, let resizing) = currentJob, let input = transcodeInput, let output = transcodeOutput else {
+    private func finalizeTranscode(ok: Bool, outputInfo: VideoInfo? = nil) {
+        guard case .transcode(let reencode, let resizing, let hdr) = currentJob, let input = transcodeInput, let output = transcodeOutput else {
             phase = .failed(tr("Не получилось преобразовать видео"))
             return
         }
@@ -1769,19 +1778,37 @@ final class DownloadManager: ObservableObject {
         transcodeOutput = nil
         transcodeDuration = nil
         let fm = FileManager.default
-        if ok, (try? fm.replaceItemAt(input, withItemAt: output)) != nil {
-            markVideoFinished(reencode && pendingVideoFormat.convertsToH264 ? tr("Готово ✅ (перекодировано в H.264)") : tr("Готово ✅"), file: input)
-            return
+        let changeContainer = input.pathExtension.lowercased() != output.pathExtension.lowercased()
+        if ok {
+            var stem = input.deletingPathExtension().lastPathComponent
+            if resizing, let width = outputInfo?.width, let height = outputInfo?.height {
+                stem = stem.replacingOccurrences(of: #"^\d+x\d+ "#, with: "\(width)x\(height) ", options: .regularExpression)
+            }
+            let finished = input.deletingLastPathComponent().appendingPathComponent(stem).appendingPathExtension(output.pathExtension)
+            do {
+                if finished != input {
+                    try fm.moveItem(at: output, to: finished)
+                    try? fm.removeItem(at: input)
+                } else {
+                    _ = try fm.replaceItemAt(input, withItemAt: output)
+                }
+                markVideoFinished(reencode && pendingVideoFormat.convertsToH264 && !hdr ? tr("Готово ✅ (перекодировано в H.264)") : tr("Готово ✅"),
+                                  file: finished)
+                return
+            } catch {
+                // Leave the original available until the converted file is in its final place.
+            }
         }
         try? fm.removeItem(at: output)
-        if pendingStripAudio || resizing {
-            // The original would violate the requested height or audio settings.
-            try? fm.removeItem(at: input)
+        if pendingStripAudio || resizing || changeContainer || hdr || !pendingVideoFormat.convertsToH264 {
+            // The original would violate the requested height, container, or audio settings.
+            if !changeContainer && !hdr { try? fm.removeItem(at: input) }
             statusLine = tr("Ошибка")
             let problem = DownloadIssue("Не получилось преобразовать видео")
             issue = problem
             phase = .failed(problem.text)
-            DiagnosticReporter.noteDownloadFailure(category: resizing ? "разрешение видео" : "видео без звука", host: nil, log: attemptLog)
+            let category = hdr || changeContainer ? "формат видео" : (resizing ? "разрешение видео" : "видео без звука")
+            DiagnosticReporter.noteDownloadFailure(category: category, source: pendingURL, log: attemptLog)
         } else {
             markVideoFinished(tr("Скачано, но не в H.264"), file: input, conversionFailed: true)
         }
@@ -1878,9 +1905,36 @@ final class DownloadManager: ObservableObject {
         return h * 3600 + mm * 60 + s
     }
 
+    private struct HDRColor {
+        var matrix: String
+        var primaries: String
+        var transfer: String
+        var range: String
+    }
+
+    private struct VideoInfo {
+        var codec: String?
+        var duration: Double?
+        var audioCodec: String?
+        var width: Int?
+        var height: Int?
+        var codedHeight: Int?
+        var hdr: HDRColor?
+        var dolbyVision = false
+
+        var isHDR: Bool { hdr != nil || dolbyVision }
+    }
+
+    private static let ffmpegAudioRegex = try! NSRegularExpression(
+        pattern: #"^\s*Stream #\d+:\d+.*: Audio: (\w+)"#
+    )
+    private static let ffmpegHDRRegex = try! NSRegularExpression(
+        pattern: #"([\w-]+)/([\w-]+)/(smpte2084|arib-std-b67)"#
+    )
+
     /// Runs `ffmpeg -i FILE` (which exits non-zero but prints stream info) and
     /// reads the first video stream, matching the stream mapped by the converter.
-    private static func probeVideo(at url: URL, ffmpeg: String) -> (codec: String?, duration: Double?, hasAudio: Bool?, height: Int?) {
+    private static func probeVideo(at url: URL, ffmpeg: String) -> VideoInfo {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: ffmpeg)
         p.arguments = ["-hide_banner", "-i", url.path]
@@ -1888,43 +1942,64 @@ final class DownloadManager: ObservableObject {
         p.standardError = errPipe
         p.standardOutput = Pipe()
 
-        do { try p.run() } catch { return (nil, nil, nil, nil) }
+        do { try p.run() } catch { return VideoInfo() }
         let data = errPipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
 
-        guard let text = String(data: data, encoding: .utf8) else { return (nil, nil, nil, nil) }
+        guard let text = String(data: data, encoding: .utf8) else { return VideoInfo() }
 
         var codec: String?
         var duration: Double?
         var width: Int?
         var height: Int?
+        var codedHeight: Int?
         var firstVideo = false
+        var audioCodec: String?
+        var hdr: HDRColor?
+        var dolbyVision = false
         for line in text.split(separator: "\n").map(String.init) {
             let range = NSRange(line.startIndex..., in: line)
+            if audioCodec == nil, let match = ffmpegAudioRegex.firstMatch(in: line, range: range),
+               let value = Range(match.range(at: 1), in: line) {
+                audioCodec = String(line[value])
+            }
             if line.trimmingCharacters(in: .whitespaces).hasPrefix("Stream #") {
                 firstVideo = codec == nil && line.contains(": Video:")
                 if firstVideo, let match = ffmpegVideoRegex.firstMatch(in: line, range: range),
                    let value = Range(match.range(at: 1), in: line) {
                     codec = String(line[value])
+                    let transfer = ["smpte2084", "arib-std-b67"].first { line.contains($0) }
+                    if let transfer {
+                        var matrix = "bt2020nc"
+                        var primaries = "bt2020"
+                        if let color = ffmpegHDRRegex.firstMatch(in: line, range: range),
+                           let m = Range(color.range(at: 1), in: line), let p = Range(color.range(at: 2), in: line) {
+                            if line[m] != "unknown" { matrix = String(line[m]) }
+                            if line[p] != "unknown" { primaries = String(line[p]) }
+                        }
+                        hdr = HDRColor(matrix: matrix, primaries: primaries, transfer: transfer,
+                                       range: line.contains("(pc,") ? "pc" : "tv")
+                    }
                     if let size = ffmpegSizeRegex.firstMatch(in: line, range: range),
                        let w = Range(size.range(at: 1), in: line), let h = Range(size.range(at: 2), in: line) {
                         width = Int(line[w])
                         height = Int(line[h])
+                        codedHeight = height
                     }
                 }
+            } else if firstVideo, line.localizedCaseInsensitiveContains("DOVI configuration record") {
+                dolbyVision = true
             } else if firstVideo, let match = ffmpegRotationRegex.firstMatch(in: line, range: range),
                       let value = Range(match.range(at: 1), in: line), let angle = Double(line[value]),
                       abs(angle.truncatingRemainder(dividingBy: 180)) == 90 {
-                height = width
+                (width, height) = (height, width)
             }
             if duration == nil {
                 duration = parseHMS(line, regex: ffmpegDurationRegex)
             }
         }
-        // An unreadable input also produces output on stderr. Only trust an empty audio
-        // list if ffmpeg actually identified the video stream.
-        let hasAudio = text.range(of: #"(?m)^\s*Stream #\d+:\d+.*: Audio:"#, options: .regularExpression) != nil
-        return (codec, duration, codec == nil ? nil : hasAudio, height)
+        return VideoInfo(codec: codec, duration: duration, audioCodec: audioCodec, width: width, height: height,
+                         codedHeight: codedHeight, hdr: hdr, dolbyVision: dolbyVision)
     }
 
     /// Turns yt-dlp's other common failures into a one-line explanation.

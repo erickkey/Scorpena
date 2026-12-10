@@ -71,10 +71,11 @@ struct ContentView: View {
     }
 
     /// «10 из 558 МБ» (the unit once when it is the same for both).
-    static func progressAmounts(done: Int64, total: Int64) -> String {
+    static func progressAmounts(done: Int64, total: Int64, estimated: Bool = false) -> String {
         let d = formatBytesParts(done), t = formatBytesParts(total)
-        let text = d.unit == t.unit ? "\(d.number) " + tr("из") + " \(t.number) \(t.unit)"
-                                    : "\(d.number) \(d.unit) " + tr("из") + " \(t.number) \(t.unit)"
+        let totalLabel = (estimated ? "≈ " : "") + "\(t.number) \(t.unit)"
+        let text = d.unit == t.unit ? "\(d.number) " + tr("из") + " " + totalLabel
+                                    : "\(d.number) \(d.unit) " + tr("из") + " " + totalLabel
         return text
     }
 
@@ -549,6 +550,9 @@ struct ContentView: View {
 
     /// Lines starting with «## » are section headings (Новое / Улучшения / Исправлено), the rest are bullets.
     static let changelog: [String: [String]] = [
+        "3.2.6": [
+            "**Крупные исправления** и небольшие улучшения.",
+        ],
         "3.2.5": [
             "**Крупные исправления** и небольшие улучшения.",
         ],
@@ -811,10 +815,15 @@ struct ContentView: View {
     /// (the wait is so that half-typed links aren't checked).
     private func scheduleQualityCheck() {
         qualityCheckWork?.cancel()
-        guard Self.isCheckable(urlString), PlaylistLink.qualityLimits(for: urlString) == nil else { return }
+        guard Self.isCheckable(urlString), PlaylistLink.detect(urlString)?.hasVideo != false else {
+            TrimModel.cancelPrefetch()
+            return
+        }
+        let link = urlString
         let work = DispatchWorkItem {
-            guard Self.isCheckable(urlString), manager.availableHeights.isEmpty, !manager.isProbing else { return }
-            manager.probeQuality(urlString: urlString)
+            guard urlString == link else { return }
+            TrimModel.prefetch(link, using: manager)
+            if manager.availableHeights.isEmpty, !manager.isProbing { manager.probeQuality(urlString: link) }
         }
         qualityCheckWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
@@ -834,8 +843,10 @@ struct ContentView: View {
                 Toggle(tr("без звука"), isOn: $videoNoAudio)
                     .toggleStyle(.checkbox)
                 Text("·")
-                QualityPicker(manager: manager, link: urlString, height: $qualityHeight)
-                Text("·")
+                if PlaylistLink.detect(urlString)?.hasVideo != false {
+                    QualityPicker(manager: manager, stripAudio: videoNoAudio, height: $qualityHeight)
+                    Text("·")
+                }
             }
             Button { chooseFolder() } label: {
                 Text(tr("Папка:") + " " + folderName)
@@ -1047,7 +1058,7 @@ struct ContentView: View {
         showAccessHint = false
         let link = urlString
         if let list = PlaylistLink.detect(urlString) {
-            PlaylistFlow.start(list, ytDlp: manager.ytDlpPath, maxHeight: manager.selectedHeight(qualityHeight, for: urlString),
+            PlaylistFlow.start(list, ytDlp: manager.ytDlpPath,
                                audioOnly: audioOnly, stripAudio: videoNoAudio,
                                destination: destinationURL,
                                hooks: .init(status: { text, isError in
@@ -1073,7 +1084,7 @@ struct ContentView: View {
     private func submitCurrentLink(audioOnly: Bool) {
         // Before a probe, the UI only shows "Максимально доступное" — honor
         // that rather than a stale specific height picked in a past probe.
-        let effectiveMaxHeight = manager.selectedHeight(qualityHeight, for: urlString)
+        let effectiveMaxHeight = manager.selectedHeight(qualityHeight)
         let item = QueuedDownload(
             url: urlString.trimmingCharacters(in: .whitespacesAndNewlines),
             destination: destinationURL,
@@ -1082,7 +1093,8 @@ struct ContentView: View {
             stripAudio: videoNoAudio,
             videoFormat: .current,
             audioFormat: .current,
-            expectedBytes: manager.expectedSize(height: effectiveMaxHeight, audioOnly: audioOnly))
+            expectedBytes: manager.expectedSize(height: effectiveMaxHeight, audioOnly: audioOnly, stripAudio: videoNoAudio),
+            exactHeight: effectiveMaxHeight != nil)
         if queue.isActive(url: item.url, audioOnly: audioOnly) {
             playlistStatus = tr("Эта ссылка уже скачивается или стоит в очереди")
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { playlistStatus = nil }
@@ -1432,24 +1444,39 @@ struct AdvancedSettingsView: View {
     @ObservedObject private var languageSettings = LanguageSettings.shared
 
     var body: some View {
-        VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 12) {
-                notificationsBlock.card()
-                speedBlock.card()
-                openFolderBlock.card()
-                cleanupBlock.card()
-                updatesBlock.card()
-                languageBlock.card()
-                diagnosticsBlock.card()
-            }
-            .padding(EdgeInsets(top: 20, leading: 20, bottom: 6, trailing: 20))
+        VStack(spacing: 14) {
+            HStack(alignment: .top, spacing: 12) {
+                VStack(spacing: 10) {
+                    compactCard {
+                        VStack(alignment: .leading, spacing: 12) {
+                            speedBlock
+                            Divider()
+                            openFolderBlock
+                        }
+                    }
+                    compactCard {
+                        updatesBlock.frame(maxHeight: .infinity, alignment: .topLeading)
+                    }
+                }.frame(width: 380)
+                VStack(spacing: 10) {
+                    compactCard { cleanupBlock }
+                    compactCard {
+                        notificationsBlock.frame(maxHeight: .infinity, alignment: .topLeading)
+                    }
+                    compactCard { languageBlock }
+                    compactCard { diagnosticsBlock }
+                }.frame(width: 380)
+            }.fixedSize(horizontal: false, vertical: true)
             Button(tr("Закрыть")) { onClose() }
                 .buttonStyle(PrimaryPillStyle())
                 .keyboardShortcut(.defaultAction)
-                .padding(.vertical, 16)
         }
-        .frame(width: 460)
-        .fixedSize(horizontal: false, vertical: true)
+        .padding(18)
+        .fixedSize(horizontal: true, vertical: true)
+    }
+
+    private func compactCard<V: View>(@ViewBuilder content: () -> V) -> some View {
+        content().padding(.horizontal, 4).card(padding: 11)
     }
 
     private var notificationsBlock: some View {
@@ -1498,7 +1525,7 @@ struct AdvancedSettingsView: View {
                 Slider(value: Binding(get: { Double(speedStep) },
                                       set: { speedStep = Int($0.rounded()) }),
                        in: 0...Double(SpeedLimit.steps.count - 1), step: 1)
-                    .frame(width: 210)
+                    .frame(maxWidth: .infinity)
                 VStack(alignment: .leading, spacing: 0) {
                     Text(SpeedLimit.title(step: speedStep))
                         .font(.callout.monospacedDigit())
@@ -1508,7 +1535,7 @@ struct AdvancedSettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                .frame(width: 150, alignment: .leading)
+                .frame(width: 125, alignment: .leading)
             }
             .onChange(of: speedStep) { _ in
                 for engine in DownloadQueue.shared.managers { engine.speedLimitChanged() }
@@ -1519,10 +1546,12 @@ struct AdvancedSettingsView: View {
     private var cleanupBlock: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(tr("Напоминание об очистке")).font(.callout.bold())
-            PillSegments(options: Cleanup.Reminder.allCases.map { ($0.rawValue, $0.title) }, selected: cleanupReminder) {
-                cleanupReminder = $0
-            }
-            HStack(spacing: 10) {
+            HStack(spacing: 0) {
+                PillSegments(options: Cleanup.Reminder.allCases.map { ($0.rawValue, $0.title) }, selected: cleanupReminder) {
+                    cleanupReminder = $0
+                }
+                .fixedSize()
+                Spacer(minLength: 8)
                 Button(tr("Очистить сейчас")) {
                     cleanupNote = nil
                     Cleanup.cleanNow(queue: DownloadQueue.shared) { found in
@@ -1530,9 +1559,10 @@ struct AdvancedSettingsView: View {
                     }
                 }
                 .buttonStyle(SoftPillStyle(compact: true))
-                if let cleanupNote {
-                    Text(cleanupNote).font(.caption).foregroundStyle(.secondary)
-                }
+                .fixedSize()
+            }
+            if let cleanupNote {
+                Text(cleanupNote).font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -1590,11 +1620,8 @@ struct AdvancedSettingsView: View {
     private var diagnosticsBlock: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(tr("Отчёты о сбоях")).font(.callout.bold())
-            switchRow(tr("Отправлять разработчику анонимные отчёты о сбоях"), isOn: $sendDiagnostics)
+            switchRow(tr("Отправлять разработчику отчёты о сбоях"), isOn: $sendDiagnostics)
                 .onChange(of: sendDiagnostics) { _ in DiagnosticReporter.resumeDelivery() }
-            Text(tr("Анонимно, без ссылок и личных данных."))
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 
@@ -2189,7 +2216,7 @@ struct LegalView: View {
                     "Автор не гарантирует, что программа работает, работает правильно или продолжит работать в будущем.",
                 ].map(tr))
 
-                para("Отчёты о сбоях.", "При серьёзных сбоях программа может отправить разработчику короткий анонимный отчёт без ссылок и личных данных. Отключить можно в «Дополнительно».")
+                para("Отчёты о сбоях.", "При сбое Scorpena может отправить разработчику отчёт. Отчёты можно отключить в разделе «Дополнительно».")
                     .card()
 
                 Text(tr("Программа распространяется бесплатно, в текущем виде, без каких-либо гарантий. Скачивая что-либо через программу, ты действуешь на свой страх и риск и полностью принимаешь ответственность на себя."))

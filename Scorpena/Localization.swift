@@ -202,6 +202,10 @@ enum Translations {
         "Если закрыть программу сейчас, скачивание остановится. Оно продолжится, когда ты откроешь программу снова.": "If you close the app now, the download will stop. It will carry on when you open the app again.",
         "Всё равно закрыть": "Close anyway",
         "Остаться": "Stay",
+        "Что очистить?": "What would you like to clean up?",
+        "Недокачанные файлы": "Unfinished downloads",
+        "Предпросмотры для обрезки": "Clip previews",
+        "Старше 7 дней": "Older than 7 days",
         "Пора прибраться": "Time to tidy up",
         "Старые записи истории и недокачанные видео занимают %@. Удалить их? Твои скачанные файлы останутся на месте.": "Old history entries and unfinished videos take up %@. Delete them? Your downloaded files will stay where they are.",
         "Почистить": "Clean up",
@@ -239,6 +243,9 @@ enum Translations {
 
         // MARK: Quality section
         "Максимально доступное": "Best available",
+        "Лучшее для каждого видео": "Best for each video",
+        "До %dp": "Up to %dp",
+        "Каждое видео скачается в выбранном качестве или в ближайшем доступном.": "Each video will download at the selected quality or the closest available.",
         "Максимальное": "Best",
         "Максимальное: %@":
             "Best: %@",
@@ -299,8 +306,7 @@ enum Translations {
             "The new version %@ didn't pass the check, kept %@.",
         "Не удалось проверить обновления: нет связи с интернетом.":
             "Couldn't check for updates: no internet connection.",
-        "Отправлять разработчику анонимные отчёты о сбоях": "Send anonymous crash reports to the developer",
-        "Анонимно, без ссылок и личных данных.": "Anonymous, no links or personal data.",
+        "Отправлять разработчику отчёты о сбоях": "Send error reports to the developer",
         "Дождись окончания скачивания и нажми кнопку обновления ещё раз.": "Wait for the download to finish, then press the update button again.",
         "Вышла новая версия %@": "Version %@ is out",
         "Обновимся прямо сейчас? Займёт около минуты, программа сама перезапустится. Настройки и история сохранятся.": "Update right now? It takes about a minute and the app restarts by itself. Your settings and history are kept.",
@@ -511,8 +517,8 @@ enum Translations {
             "The app is distributed free of charge, as-is, without any warranty. By downloading anything through it, you act at your own risk and take full responsibility.",
         "Понятно": "Got it",
         "Отчёты о сбоях.": "Crash reports.",
-        "При серьёзных сбоях программа может отправить разработчику короткий анонимный отчёт без ссылок и личных данных. Отключить можно в «Дополнительно».":
-            "In case of a serious failure the app may send the developer a short anonymous report with no links or personal data. You can turn this off in “Advanced”.",
+        "При сбое Scorpena может отправить разработчику отчёт. Отчёты можно отключить в разделе «Дополнительно».":
+            "If an error occurs, Scorpena may send a report to the developer. You can turn off reports in “Advanced”.",
 
         // MARK: DownloadManager — probe status
 

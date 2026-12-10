@@ -2,8 +2,7 @@ import AppKit
 import Darwin
 import SwiftUI
 
-/// At launch, as often as the user chose: if old history pictures and abandoned partial
-/// downloads add up to a lot of space, offer to remove them.
+/// Measures the eligible files before asking which categories to clear.
 enum Cleanup {
     private static let lastCheckKey = "lastCleanupCheck"
     private static let threshold: Int64 = 100_000_000
@@ -22,6 +21,8 @@ enum Cleanup {
     }
 
     private static func isStale(_ url: URL, olderThan cutoff: Date, includeEmptyStaging: Bool) -> Bool {
+        // The preview cache manages its own limit. Its contents are finished, reusable videos.
+        guard url.lastPathComponent != PreviewCache.directoryName else { return false }
         let fm = FileManager.default
         let attrs = try? fm.attributesOfItem(atPath: url.path)
         if let date = attrs?[.modificationDate] as? Date, date < cutoff { return true }
@@ -30,11 +31,13 @@ enum Cleanup {
             && (try? fm.contentsOfDirectory(atPath: url.path).isEmpty) == true
     }
 
-    private static func stalePartials(olderThan cutoff: Date, includeEmptyStaging: Bool = false) -> [URL] {
+    private static func stalePartials(olderThan cutoff: Date, excluding protected: Set<String>,
+                                      includeEmptyStaging: Bool = false) -> [URL] {
         partialRoots.flatMap { root in
             let entries = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
             return entries.filter {
-                $0.lastPathComponent != "temp" && isStale($0, olderThan: cutoff, includeEmptyStaging: includeEmptyStaging)
+                $0.lastPathComponent != "temp" && !protected.contains($0.resolvingSymlinksInPath().path)
+                    && isStale($0, olderThan: cutoff, includeEmptyStaging: includeEmptyStaging)
             }
         }
     }
@@ -46,9 +49,10 @@ enum Cleanup {
         let batch = stagedRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
         guard (try? FileManager.default.createDirectory(at: batch, withIntermediateDirectories: true)) != nil else { return nil }
         let roots = Set(partialRoots.map { $0.resolvingSymlinksInPath().path })
+        let protected = TrimModel.protectedPreviewDirectories
         for (index, url) in urls.enumerated() {
             let parent = url.deletingLastPathComponent().resolvingSymlinksInPath().path
-            guard roots.contains(parent), url.lastPathComponent != "temp",
+            guard roots.contains(parent), url.lastPathComponent != "temp", !protected.contains(url.resolvingSymlinksInPath().path),
                   isStale(url, olderThan: cutoff, includeEmptyStaging: includeEmptyStaging) else { continue }
             let target = batch.appendingPathComponent(String(index))
             // A rename changes only filesystem metadata. If it cannot be done, leave the source in place.
@@ -78,13 +82,16 @@ enum Cleanup {
 
     private static func size(of url: URL) -> Int64 {
         let fm = FileManager.default
+        guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]) else { return 0 }
+        guard values.isDirectory == true, values.isSymbolicLink != true else { return Int64(values.fileSize ?? 0) }
         var total: Int64 = 0
-        if let walker = fm.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey]) {
+        if let walker = fm.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey]) {
             for case let file as URL in walker {
-                total += Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                if let child = try? file.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey]), child.isDirectory != true {
+                    total += Int64(child.fileSize ?? 0)
+                }
             }
         }
-        total += Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
         return total
     }
 
@@ -118,8 +125,9 @@ enum Cleanup {
             return
         }
         let cutoff = Date().addingTimeInterval(-automaticAge)
+        let protected = TrimModel.protectedPreviewDirectories
         DispatchQueue.global(qos: .utility).async {
-            let urls = stalePartials(olderThan: cutoff, includeEmptyStaging: true)
+            let urls = stalePartials(olderThan: cutoff, excluding: protected, includeEmptyStaging: true)
             DispatchQueue.main.async {
                 stageAndDiscard(urls, queue: queue, olderThan: cutoff, includeEmptyStaging: true)
                 checkReminder(queue: queue)
@@ -138,33 +146,86 @@ enum Cleanup {
         }
         guard now.timeIntervalSince(last) >= period else { return }
         defaults.set(now, forKey: lastCheckKey)
-        offer(queue: queue, minimum: threshold) { _ in }
+        offer(queue: queue, reminder: true) { _ in }
     }
 
     /// «Очистить сейчас»: asks regardless of size; says so (false) when there is nothing to remove.
     static func cleanNow(queue: DownloadQueue, completion: @escaping (Bool) -> Void) {
-        offer(queue: queue, minimum: 1, completion: completion)
+        offer(queue: queue, reminder: false, completion: completion)
     }
 
-    private static func offer(queue: DownloadQueue, minimum: Int64, completion: @escaping (Bool) -> Void) {
-        let cutoff = Date().addingTimeInterval(-age)
+    enum Category: CaseIterable {
+        case partials, history, previews
+
+        var title: String {
+            switch self {
+            case .partials: return tr("Недокачанные файлы")
+            case .history: return tr("История скачиваний")
+            case .previews: return tr("Предпросмотры для обрезки")
+            }
+        }
+    }
+
+    struct Offer {
+        let reminder: Bool
+        let cutoff: Date
+        let partials: [URL]
+        let partialBytes: Int64
+        let history: (count: Int, bytes: Int64)
+        let previews: [PreviewCache.CleanupEntry]
+
+        var defaultSelection: Set<Category> { partials.isEmpty ? [] : [.partials] }
+        func summary(_ category: Category) -> (count: Int, bytes: Int64) {
+            switch category {
+            case .partials: return (partials.count, partialBytes)
+            case .history: return history
+            case .previews: return (previews.count, previews.reduce(0) { $0 + $1.bytes })
+            }
+        }
+        func bytes(for categories: Set<Category>) -> Int64 {
+            categories.reduce(0) { $0 + summary($1).bytes }
+        }
+        func clean(_ selection: Set<Category>, queue: DownloadQueue) {
+            if selection.contains(.partials) {
+                Cleanup.stageAndDiscard(partials, queue: queue, olderThan: cutoff)
+            }
+            if selection.contains(.history) {
+                DownloadHistory.shared.removeEntries(olderThan: cutoff)
+            }
+            if selection.contains(.previews) {
+                PreviewCache.removeForCleanup(previews, olderThan: cutoff, excluding: TrimPanel.shared.openPreviewFile)
+            }
+        }
+    }
+
+    private static func offer(queue: DownloadQueue, reminder: Bool, completion: @escaping (Bool) -> Void) {
+        scan(queue: queue, reminder: reminder) { offer in
+            let categories = Category.allCases
+            let hasData = reminder ? offer.bytes(for: Set(categories)) >= threshold
+                : categories.contains { offer.summary($0).count > 0 }
+            completion(hasData)
+            if hasData {
+                CleanupPanel.shared.show(offer) { selection in offer.clean(selection, queue: queue) }
+            }
+        }
+    }
+
+    static func scan(queue: DownloadQueue, reminder: Bool, completion: @escaping (Offer) -> Void) {
+        // A manual cleanup includes everything present now. Later work belongs to the next offer.
+        let cutoff = reminder ? Date().addingTimeInterval(-age) : Date()
         let scanPartials = queue.canRemovePartials
+        let protected = TrimModel.protectedPreviewDirectories
         DispatchQueue.global(qos: .utility).async {
-            let urls = scanPartials ? stalePartials(olderThan: cutoff) : []
-            let bytes = urls.reduce(Int64(0)) { $0 + size(of: $1) }
+            let urls = scanPartials ? stalePartials(olderThan: cutoff, excluding: protected) : []
+            let sizes = urls.map { (url: $0, bytes: size(of: $0)) }
             DispatchQueue.main.async {
-                let idle = queue.canRemovePartials
-                let history = DownloadHistory.shared.staleSummary(olderThan: cutoff)
-                let total = (idle ? bytes : 0) + history.bytes
-                guard total >= minimum || (minimum == 1 && history.count > 0) else {
-                    completion(false)
-                    return
-                }
-                completion(true)
-                CleanupPanel.shared.show(bytes: total) {
-                    DownloadHistory.shared.removeEntries(olderThan: cutoff)
-                    if idle { stageAndDiscard(urls, queue: queue, olderThan: cutoff) }
-                }
+                let protectedNow = TrimModel.protectedPreviewDirectories
+                let partials = queue.canRemovePartials ? sizes.filter { !protectedNow.contains($0.url.resolvingSymlinksInPath().path) } : []
+                let offer = Offer(reminder: reminder, cutoff: cutoff, partials: partials.map(\.url),
+                                  partialBytes: partials.reduce(0) { $0 + $1.bytes },
+                                  history: DownloadHistory.shared.staleSummary(olderThan: cutoff),
+                                  previews: PreviewCache.cleanupEntries(olderThan: cutoff, excluding: TrimPanel.shared.openPreviewFile))
+                completion(offer)
             }
         }
     }
@@ -174,14 +235,12 @@ final class CleanupPanel {
     static let shared = CleanupPanel()
     private var window: NSWindow?
 
-    func show(bytes: Int64, onClean: @escaping () -> Void) {
+    func show(_ offer: Cleanup.Offer, onClean: @escaping (Set<Cleanup.Category>) -> Void) {
         window?.close()
-        let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-            .replacingOccurrences(of: " ", with: "\u{00A0}")
-        let win = makeDialogWindow(CleanupView(size: size, onLater: { [weak self] in
+        let win = makeDialogWindow(CleanupView(offer: offer, selection: offer.defaultSelection, onLater: { [weak self] in
             self?.window?.close()
-        }, onClean: { [weak self] in
-            onClean()
+        }, onClean: { [weak self] selection in
+            onClean(selection)
             self?.window?.close()
         }))
         win.makeKeyAndOrderFront(nil)
@@ -190,17 +249,41 @@ final class CleanupPanel {
 }
 
 private struct CleanupView: View {
-    let size: String
+    let offer: Cleanup.Offer
+    @State var selection: Set<Cleanup.Category>
     let onLater: () -> Void
-    let onClean: () -> Void
+    let onClean: (Set<Cleanup.Category>) -> Void
 
     @ObservedObject private var languageSettings = LanguageSettings.shared
 
     var body: some View {
-        DialogLayout(title: tr("Пора прибраться"),
-                     message: trf("Старые записи истории и недокачанные видео занимают %@. Удалить их? Твои скачанные файлы останутся на месте.", size)) {
+        DialogLayout(title: tr("Что очистить?"), message: offer.reminder ? tr("Старше 7 дней") : "", extra: {
+            VStack(spacing: 8) {
+                ForEach(Cleanup.Category.allCases, id: \.self) { category in
+                    let group = offer.summary(category)
+                    Toggle(isOn: Binding(get: { selection.contains(category) }, set: { checked in
+                        if checked { selection.insert(category) } else { selection.remove(category) }
+                    })) {
+                        HStack {
+                            Text(category.title)
+                            Spacer(minLength: 10)
+                            Text(size(group.bytes)).monospacedDigit().foregroundStyle(.secondary)
+                        }.contentShape(Rectangle())
+                    }
+                    .toggleStyle(.checkbox)
+                    .disabled(group.count == 0)
+                }
+            }
+        }) {
             DialogButton(title: tr("Позже"), action: onLater)
-            DialogButton(title: tr("Почистить"), primary: true, action: onClean)
+            DialogButton(title: tr("Очистить") + " · " + size(offer.bytes(for: selection)), primary: true) {
+                onClean(selection)
+            }.disabled(selection.isEmpty)
         }
+    }
+
+    private func size(_ bytes: Int64) -> String {
+        bytes.formatted(.byteCount(style: .file, spellsOutZero: false)
+            .locale(Locale(identifier: languageSettings.language.localeIdentifier)))
     }
 }

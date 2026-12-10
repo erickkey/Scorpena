@@ -153,15 +153,21 @@ final class DownloadHistory: ObservableObject {
         prune()
     }
 
-    /// What entries older than `cutoff` would free: how many, and the size of their pictures.
+    /// Serialized records and covers that the remaining entries no longer need.
     func staleSummary(olderThan cutoff: Date) -> (count: Int, bytes: Int64) {
         let old = items.filter { $0.date < cutoff }
-        let bytes = old.compactMap { item -> Int64? in
-            guard let url = thumbnailURL(for: item),
-                  let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize else { return nil }
-            return Int64(size)
-        }.reduce(0, +)
-        return (old.count, bytes)
+        guard !old.isEmpty else { return (0, 0) }
+        let remaining = items.filter { $0.date >= cutoff }
+        let covers = Set(old.compactMap(\.thumbnailFile)).subtracting(remaining.compactMap(\.thumbnailFile))
+        let coverBytes = covers.reduce(Int64(0)) { sum, name in
+            let size = try? dir.appendingPathComponent(name).resourceValues(forKeys: [.fileSizeKey]).fileSize
+            return sum + Int64(size ?? 0)
+        }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        // The enclosing brackets stay. One additional comma goes away if entries remain.
+        let recordBytes = max(0, ((try? encoder.encode(old).count) ?? 2) - 2) + (remaining.isEmpty ? 0 : 1)
+        return (old.count, coverBytes + Int64(recordBytes))
     }
 
     func removeEntries(olderThan cutoff: Date) {
