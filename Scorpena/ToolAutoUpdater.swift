@@ -26,14 +26,21 @@ final class ToolAutoUpdater {
     private let lastRepairKey = "lastRepairToolUpdate"
     private let queue = DispatchQueue(label: "tool-auto-updater", qos: .utility)
     private var running = false                       // main thread only
+    private var waiting: [(Outcome) -> Void] = []
+
+    private func complete(_ outcome: Outcome) {
+        let callbacks = waiting
+        waiting.removeAll()
+        running = false
+        for callback in callbacks { callback(outcome) }
+    }
 
     /// A long-lived, public video — used only to tell "yt-dlp works" from
     /// "this yt-dlp is broken", never shown to the user.
     private static let canaryURL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 
     private let supportDir: URL = {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let dir = base.appendingPathComponent("VideoDownloader", isDirectory: true)
+        let dir = AppSupport.folder
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }()
@@ -60,7 +67,7 @@ final class ToolAutoUpdater {
         queue.async { [self] in
             let outcome = update(ytDlp: ytDlp, knownVersion: knownVersion)
             DispatchQueue.main.async {
-                self.running = false
+                self.complete(outcome)
                 if case .updated = outcome { completion() }
             }
         }
@@ -85,7 +92,7 @@ final class ToolAutoUpdater {
         queue.async { [self] in
             let outcome = update(ytDlp: ytDlp, knownVersion: knownVersion, force: true)
             DispatchQueue.main.async {
-                self.running = false
+                self.complete(outcome)
                 completion(outcome)
             }
         }
@@ -94,6 +101,9 @@ final class ToolAutoUpdater {
     /// The "Проверить сейчас" button: same safe update as the daily one,
     /// without the once-a-day limit. Main thread; `completion` also main.
     func updateNow(ytDlp: String, knownVersion: String?, onStage: @escaping (Stage) -> Void, completion: @escaping (Outcome) -> Void) {
+        // A manual or recovery check may arrive during the daily check or repair.
+        // Share that result instead of leaving a caller waiting indefinitely.
+        waiting.append(completion)
         guard !running else { return }
         running = true
         queue.async { [self] in
@@ -102,10 +112,14 @@ final class ToolAutoUpdater {
                 DispatchQueue.main.async { onStage(stage) }
             }
             DispatchQueue.main.async {
-                self.running = false
-                completion(outcome)
+                self.complete(outcome)
             }
         }
+    }
+
+    func checkAfterForbidden(ytDlp: String, knownVersion: String?, completion: @escaping (Outcome) -> Void) {
+        guard ToolLocator.isBundled(ytDlp) else { completion(.failed); return }
+        updateNow(ytDlp: ytDlp, knownVersion: knownVersion, onStage: { _ in }, completion: completion)
     }
 
     // MARK: Folders next to the live binary

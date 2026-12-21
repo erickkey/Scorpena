@@ -284,16 +284,20 @@ enum DiagnosticReporter {
         return RunResult(status: process.terminationStatus, killedBySignal: process.terminationReason == .uncaughtSignal)
     }
 
-    static func noteDownloadFailure(category: String, source: String, log: String) {
-        let failure = downloadFailureReport(category: category, source: source, log: log)
+    static func noteDownloadFailure(category: String, source: String, log: String, section: ClipSection? = nil, recovery: String? = nil) {
+        let failure = downloadFailureReport(category: category, source: source, log: log, section: section, recovery: recovery)
         report(.repeatedFailures, details: failure.details, downloadCause: failure.cause)
     }
 
-    static func downloadFailureReport(category: String, source: String, log: String) -> (details: String, cause: String) {
+    static func downloadFailureReport(category: String, source: String, log: String, section: ClipSection? = nil, recovery: String? = nil) -> (details: String, cause: String) {
         let url = DownloadManager.normalizedURLString(source)
         let page = DownloadManager.isYouTubeLink(url) ? DownloadLink.key(url) : url
         let site = URLComponents(string: url)?.host ?? "?"
-        let reason = lastErrorLine(in: log)
+        var reason = lastErrorLine(in: log)
+        if reason.isEmpty || reason.lowercased().hasPrefix("ffmpeg exited with code"),
+           let cause = ffmpegCause(in: log) {
+            reason = reason.isEmpty ? cause : "\(cause)\n\(reason)"
+        }
         var lines = ["\(site) — \(category)"]
         var videoKey = page
         if var parts = URLComponents(string: page), let scheme = parts.scheme?.lowercased(), ["https", "http"].contains(scheme),
@@ -317,13 +321,34 @@ enum DiagnosticReporter {
             parts.queryItems = identifiers.isEmpty ? nil : identifiers
             if let link = parts.string { lines.append(link) }
         }
+        if let section {
+            lines.append("Фрагмент \(ClipSection.mark(section.start))–\(ClipSection.mark(section.end))")
+        }
+        if let recovery { lines.append(recovery) }
         if !reason.isEmpty { lines.append(reason) }
         // Page IDs can be case-sensitive. YouTube aliases have already been canonicalized.
         // For unclassified errors the sanitized technical reason distinguishes different failures.
-        let generic = ["неизвестная ошибка", "ошибка плейлиста", "ошибка предпросмотра", "требуется вход / проверка на бота"].contains(category)
+        let generic = ["неизвестная ошибка", "FFmpeg", "ошибка плейлиста", "ошибка предпросмотра", "требуется вход / проверка на бота"].contains(category)
         let identity = [videoKey, category, generic ? reason : ""].joined(separator: "\n")
         let digest = Data(SHA256.hash(data: Data(identity.utf8))).base64EncodedString()
         return (lines.joined(separator: "\n"), digest)
+    }
+
+    // FFmpeg can put a signed URL, file path or a request header on the same line as the
+    // failure. Extract just the diagnostic, never the surrounding input or output name.
+    private static func ffmpegCause(in log: String) -> String? {
+        let causes = [
+            #"No space left on device|Permission denied|Read-only file system|Disk quota exceeded|File too large|Cannot allocate memory"#,
+            #"HTTP (?:error |status code )?[45]\d\d(?:[: ]+(?:Forbidden|Not Found|Unauthorized|Too Many Requests|Service Unavailable|Bad Gateway|Gateway Timeout))?|Server returned [45]\d\d|Connection (?:reset by peer|refused|timed out)|Operation timed out|Failed to resolve hostname|Network is unreachable|End of file|Stream ends prematurely"#,
+            #"Invalid data found when processing input|Invalid argument|Input/output error|No such file or directory|Broken pipe|moov atom not found|Output file is empty|Nothing was written into output file|Output file does not contain any stream|Encoder not found|Decoder not found|Protocol not found|Could not find codec parameters|Non-monotonous DTS"#,
+            #"Error (?:opening (?:input|output|encoder)|while decoding|initializing output stream|writing (?:header|trailer)|during demuxing|submitting a packet|muxing a packet|reinitializing filters)|Could not write header|Failed to (?:open segment|inject frame|configure output pad)"#
+        ]
+        for pattern in causes {
+            if let range = log.range(of: pattern, options: [.regularExpression, .caseInsensitive, .backwards]) {
+                return String(log[range])
+            }
+        }
+        return nil
     }
 
     /// yt-dlp's last "ERROR:" line with the site/video-id prefix and any link removed.

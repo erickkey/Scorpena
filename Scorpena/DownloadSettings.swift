@@ -198,18 +198,33 @@ struct ClipSection: Codable, Hashable {
 
     var length: Double { max(0, end - start) }
 
-    /// «1.07-3.00» — goes into the file name; «1.02.03» for an hour or more.
+    // The fields, queue and file name use the same precision as --download-sections.
+    static func hundredths(_ seconds: Double) -> Int {
+        Int(exactly: (max(0, seconds) * 100).rounded()) ?? 0
+    }
+
+    static func mark(_ seconds: Double) -> String {
+        let value = hundredths(seconds)
+        let fraction = value % 100
+        return clock(Double(value / 100)) + (fraction == 0 ? "" : String(format: ".%02d", fraction))
+    }
+
+    /// Keep the previous whole-second names, distinguish fractions from hours.
     var fileTag: String {
         func text(_ t: Double) -> String {
-            let s = Int(t.rounded())
-            return s >= 3600 ? String(format: "%d.%02d.%02d", s / 3600, s % 3600 / 60, s % 60)
-                             : String(format: "%d.%02d", s / 60, s % 60)
+            Self.mark(t).replacingOccurrences(of: ".", with: ",").replacingOccurrences(of: ":", with: ".")
         }
         return text(start) + "-" + text(end)
     }
 
     /// yt-dlp's `--download-sections` value.
-    var ytDlpValue: String { String(format: "*%.2f-%.2f", start, end) }
+    var ytDlpValue: String {
+        func seconds(_ t: Double) -> String {
+            let value = Self.hundredths(t)
+            return "\(value / 100)." + String(format: "%02d", value % 100)
+        }
+        return "*\(seconds(start))-\(seconds(end))"
+    }
 
     /// «1:07» or «1:02:03» for the fields of the clip window.
     static func clock(_ t: Double) -> String {
@@ -241,9 +256,13 @@ enum DownloadLink {
     static func key(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let url = DownloadManager.normalizedURLString(trimmed)
-        guard DownloadManager.isYouTubeLink(url), let parts = URLComponents(string: url) else {
-            return trimmed.lowercased()
-        }
+        guard !trimmed.isEmpty, var parts = URLComponents(string: url) else { return trimmed }
+        // A path, query or fragment can contain a case-sensitive video ID.
+        let host = parts.percentEncodedHost?.lowercased()
+        parts.scheme = parts.scheme?.lowercased()
+        parts.percentEncodedHost = host
+        let canonical = parts.string ?? trimmed
+        guard DownloadManager.isYouTubeLink(url) else { return canonical }
         let path = parts.path.split(separator: "/")
         let id: String?
         if parts.host?.lowercased() == "youtu.be", path.count == 1 {
@@ -257,7 +276,7 @@ enum DownloadLink {
         }
         guard let id, id.utf8.count == 11, id.utf8.allSatisfy({
             (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
-        }) else { return trimmed }
+        }) else { return canonical }
         return "https://www.youtube.com/watch?v=" + id
     }
 }

@@ -201,7 +201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        TrimModel.cancelPrefetch()
+        TrimModel.cancelAllCopies()
         DownloadHistory.shared.prune()
     }
 

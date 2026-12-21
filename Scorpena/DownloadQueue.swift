@@ -14,7 +14,7 @@ struct PlaylistInfo {
 private struct ActiveDownloadKey: Hashable {
     let link: String
     let audioOnly: Bool
-    let section: ClipSection?
+    let section: String?
 }
 
 /// One link waiting for its turn, with the choices made when it was added.
@@ -46,7 +46,7 @@ struct QueuedDownload: Identifiable {
     var formatLabel: String { audioOnly ? audioFormat.title : videoFormat.title }
 
     fileprivate var activeKey: ActiveDownloadKey {
-        ActiveDownloadKey(link: DownloadLink.key(url), audioOnly: audioOnly, section: section)
+        ActiveDownloadKey(link: DownloadLink.key(url), audioOnly: audioOnly, section: section?.ytDlpValue)
     }
 
     func forRetry() -> Self {
@@ -284,7 +284,7 @@ final class DownloadQueue: ObservableObject {
     /// Two of those at once would fight over the same partial files. Different parts (clips)
     /// of one video are different downloads: any number of them can wait together.
     func isActive(url: String, audioOnly: Bool, section: ClipSection? = nil) -> Bool {
-        let wanted = ActiveDownloadKey(link: DownloadLink.key(url), audioOnly: audioOnly, section: section)
+        let wanted = ActiveDownloadKey(link: DownloadLink.key(url), audioOnly: audioOnly, section: section?.ytDlpValue)
         return restoringItems.contains { $0.activeKey == wanted } || items.contains { $0.activeKey == wanted }
             || running.contains { $0.item.activeKey == wanted }
     }

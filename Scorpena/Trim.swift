@@ -142,10 +142,12 @@ final class TrimModel: ObservableObject {
         let issue: DownloadIssue?
     }
 
+    private enum ClipPlayback { case inactive, playing, paused }
+
     private struct PlaybackPosition {
         let time: Double
         let wasPlaying: Bool
-        let clipEnd: Double?
+        let clip: ClipPlayback
     }
 
     /// One link, with a stream and a local copy that can prepare at the same time.
@@ -160,6 +162,7 @@ final class TrimModel: ObservableObject {
         var stream: StreamState = .waiting
         var copy: CopyJob?
         var copyProblem: CopyProblem?
+        var resumePosition: PlaybackPosition?
 
         init(url: String, ytDlp: String, ffmpeg: String) {
             self.url = url
@@ -208,14 +211,13 @@ final class TrimModel: ObservableObject {
     @Published private(set) var bufferedRanges: [Range<Double>] = []
     @Published private(set) var isPlaying = false
     @Published private(set) var title: String?
-    @Published var start: Double = 0
-    @Published var end: Double = 0
+    @Published var start: Double = 0 { didSet { if start != oldValue { clipPlayback = .inactive } } }
+    @Published var end: Double = 0 { didSet { if end != oldValue { clipPlayback = .inactive } } }
     @Published var startText = "0:00"
     @Published var endText = "0:00"
     private(set) var duplicateNote = false
     @Published private(set) var queuedNote: String?
-    /// A new link is being prepared while the old video stays on the screen (so a corrected typo does
-    /// not make the preview vanish); the percent of that preparation, when known.
+    /// The current stream is switching to the local copy of the same video.
     @Published private(set) var refreshing = false
     @Published private(set) var refreshPercent: Double?
 
@@ -224,10 +226,14 @@ final class TrimModel: ObservableObject {
     // Main-thread ownership: a copy belongs to the main field until the editor adopts it.
     private static var prefetched: LoadJob?
     private static weak var editingJob: LoadJob?
+    // Closing a window releases the player, but a copy already requested by the
+    // editor belongs to the cache until it finishes or the same link is reopened.
+    private static var finishing: [String: LoadJob] = [:]
 
     static var protectedPreviewDirectories: Set<String> {
         let openDirectory = TrimPanel.shared.openPreviewFile?.deletingLastPathComponent()
-        return Set([prefetched?.copy?.directory, editingJob?.copy?.directory, openDirectory]
+        let active = [prefetched?.copy?.directory, editingJob?.copy?.directory, openDirectory]
+        return Set((active + finishing.values.map { $0.copy?.directory })
             .compactMap { $0?.resolvingSymlinksInPath().path })
     }
 
@@ -236,13 +242,20 @@ final class TrimModel: ObservableObject {
         prefetched = nil
     }
 
+    static func cancelAllCopies() {
+        cancelPrefetch()
+        editingJob?.cancelCopy()
+        finishing.values.forEach { $0.cancelCopy() }
+        finishing.removeAll()
+    }
+
     static func prefetch(_ link: String, using manager: DownloadManager) {
         let url = DownloadManager.normalizedURLString(link)
         let key = DownloadLink.key(url)
         if let current = prefetched, DownloadLink.key(current.url) == key { return }
         cancelPrefetch()
         if let active = editingJob, DownloadLink.key(active.url) == key { return }
-        guard PreviewCache.lookup(url, markUsed: false) == nil,
+        guard finishing[key] == nil, PreviewCache.lookup(url, markUsed: false) == nil,
               let ytDlp = manager.ytDlpPath, let ffmpeg = manager.ffmpegPath else { return }
         let job = LoadJob(url: url, ytDlp: ytDlp, ffmpeg: ffmpeg)
         prefetched = job
@@ -250,7 +263,8 @@ final class TrimModel: ObservableObject {
     }
 
     private var playingTempDir: URL?
-    private var loadedLink = ""
+    private var editingKey = ""
+    private var loadedKey = ""
     private var timeObserver: Any?
     private var playerObservation: AnyCancellable?
     private var bufferObservation: AnyCancellable?
@@ -261,30 +275,48 @@ final class TrimModel: ObservableObject {
     private var streamDeadline: DispatchWorkItem?
     private var stallDeadline: DispatchWorkItem?
     private var cancellables = Set<AnyCancellable>()
-    private var clipEnd: Double?          // while «Посмотреть фрагмент» is playing
+    private var endObservation: AnyCancellable?
+    private var clipPlayback = ClipPlayback.inactive {
+        didSet {
+            guard clipPlayback != oldValue else { return }
+            player?.currentItem?.forwardPlaybackEndTime = clipPlayback == .inactive
+                ? .invalid : CMTime(seconds: min(end, duration), preferredTimescale: 600)
+        }
+    }
 
     init() {
-        // A fresh link is looked at after a short pause; while a video is on the screen, the pause is
-        // 3 seconds, so correcting a typo does not make anything happen halfway through.
+        // Invalidate the previous selection synchronously. Debounce only network work.
         LinkField.clip.$text
+            .map(DownloadLink.key)
             .removeDuplicates()
-            .map { [weak self] _ in (self?.previewReady ?? false) ? 3.0 : 0.35 }
-            .map { delay in Just(()).delay(for: .seconds(delay), scheduler: DispatchQueue.main) }
-            .switchToLatest()
+            .handleEvents(receiveOutput: { [weak self] key in
+                guard let self, self.editingKey != key else { return }
+                self.editingKey = key
+                self.reset()
+                self.manager.resetProbe()
+            })
+            .debounce(for: .milliseconds(350), scheduler: DispatchQueue.main)
             .sink { [weak self] _ in self?.linkChanged() }
             .store(in: &cancellables)
     }
 
     var link: String { LinkField.clip.text.trimmingCharacters(in: .whitespacesAndNewlines) }
     var linkIsUsable: Bool { ContentView.isCheckable(link) }
-    var section: ClipSection { ClipSection(start: start, end: end) }
+    var section: ClipSection {
+        ClipSection(start: Double(ClipSection.hundredths(start)) / 100, end: Double(ClipSection.hundredths(end)) / 100)
+    }
+    private var hasMinimumLength: Bool {
+        ClipSection.hundredths(end) - ClipSection.hundredths(start) >= ClipSection.hundredths(minimumGap)
+    }
     /// The length of the video: from the viewing copy when it is ready, from the quality check before that
     /// (0 = not known yet).
     var total: Double { duration > 0 ? duration : (manager.probedDuration ?? 0) }
     /// A part can be downloaded as soon as the link is usable and the times make sense — the preview
     /// does not have to be ready (the times may be typed in at once).
     var sectionIsValid: Bool {
-        linkIsUsable && ClipSection.parse(startText) != nil && ClipSection.parse(endText) != nil && end - start >= 0.2 && start >= 0 && (total <= 0 || end <= total + 0.05)
+        linkIsUsable && editingKey == DownloadLink.key(link) &&
+            ClipSection.parse(startText) != nil && ClipSection.parse(endText) != nil &&
+            hasMinimumLength && start >= 0 && (total <= 0 || end <= total + 0.05)
     }
     /// Playing and the marks on the timeline need the viewing copy.
     var previewReady: Bool { phase == .ready }
@@ -293,18 +325,17 @@ final class TrimModel: ObservableObject {
     // MARK: Loading the viewing copy
 
     func linkChanged() {
-        guard linkIsUsable else {
-            manager.resetProbe()
-            if link.isEmpty { reset() }
-            return
-        }
-        if link != loadedLink { load() }
+        guard linkIsUsable else { manager.resetProbe(); return }
+        if loadedKey != editingKey { load() }
     }
 
     private func reset() {
         cancelLoad()
         removePlayer()
-        loadedLink = ""
+        loadedKey = ""
+        issue = nil
+        queuedNote = nil
+        duplicateNote = false
         title = nil
         duration = 0; start = 0; end = 0; current = 0
         typedByUser = false
@@ -324,22 +355,16 @@ final class TrimModel: ObservableObject {
     /// Shows the first seekable preview available. The final clip still uses the chosen quality.
     func load() {
         guard linkIsUsable else { return }
-        if loadedLink == link {
+        if loadedKey == editingKey {
             switch phase {
             case .preparing, .ready: return
             case .empty, .failed: break
             }
         }
         let url = DownloadManager.normalizedURLString(link)
-        // A video is on the screen already: it stays (dimmed, with «Готовлю просмотр…») until the new one is ready.
-        let hadPreview = phase == .ready && player != nil
-        if hadPreview {
-            cancelLoad()
-        } else {
-            reset()
-        }
+        cancelLoad()
         issue = nil
-        loadedLink = link
+        loadedKey = editingKey
         manager.resetProbe()
         // A usable local copy can open immediately, even when the online format information has expired.
         if let hit = PreviewCache.lookup(url) {
@@ -358,7 +383,11 @@ final class TrimModel: ObservableObject {
             return
         }
         let job: LoadJob
-        if let prepared = Self.prefetched, DownloadLink.key(prepared.url) == DownloadLink.key(url) {
+        let key = DownloadLink.key(url)
+        if let running = Self.finishing.removeValue(forKey: key) {
+            job = running
+            job.stream = .waiting
+        } else if let prepared = Self.prefetched, DownloadLink.key(prepared.url) == key {
             job = prepared
             Self.prefetched = nil
         } else {
@@ -367,7 +396,7 @@ final class TrimModel: ObservableObject {
         self.job = job
         job.editor = self
         Self.editingJob = job
-        if hadPreview { refreshing = true; refreshPercent = job.copyPercent } else { phase = .preparing(job.copyPercent) }
+        phase = .preparing(job.copyPercent)
 
         // Give the stream a head start. A slow lookup should neither delay the backup download
         // indefinitely nor prevent the stream from being shown when it becomes ready.
@@ -392,20 +421,37 @@ final class TrimModel: ObservableObject {
 
     private func fallBackToCopy(for job: LoadJob) {
         guard self.job === job, job.stream != .unavailable else { return }
-        let position: PlaybackPosition?
         if job.stream == .playing {
-            position = PlaybackPosition(time: current, wasPlaying: player?.timeControlStatus != .paused, clipEnd: clipEnd)
+            job.resumePosition = PlaybackPosition(time: current, wasPlaying: player?.timeControlStatus != .paused, clip: clipPlayback)
             player?.pause()
             typedByUser = true
             refreshing = true
-            refreshPercent = nil
-        } else {
-            position = nil
+            refreshPercent = job.copyPercent
         }
         job.stream = .unavailable
         stopWatchingStream()
+        if let hit = PreviewCache.lookup(job.url) {
+            let asset = AVURLAsset(url: hit.file)
+            let seconds = asset.duration.seconds
+            if seconds.isFinite, seconds > 0, asset.isPlayable {
+                showCopy(hit.file, duration: seconds, job: job)
+                return
+            }
+        }
         if let problem = job.copyProblem { showCopyProblem(problem) }
-        else { Self.loadLocalCopy(for: job, resuming: position) }
+        else { Self.loadLocalCopy(for: job) }
+    }
+
+    private func showCopy(_ file: URL, duration: Double, job: LoadJob) {
+        job.stream = .unavailable
+        stopWatchingStream()
+        show(player: AVPlayer(url: file), duration: duration)
+        if let position = job.resumePosition {
+            job.resumePosition = nil
+            seek(to: position.time)
+            clipPlayback = position.clip
+            if position.wasPlaying { player?.play() }
+        }
     }
 
     private func tryStreaming(_ preview: ProgressivePreview, job: LoadJob) {
@@ -430,8 +476,7 @@ final class TrimModel: ObservableObject {
                 guard canSeek else { return }
                 self.cancelStartupDeadlines()
                 job.stream = .playing
-                job.cancelCopy()
-                job.copyProblem = nil
+                if job.copyProblem == nil { Self.loadLocalCopy(for: job) }
                 self.title = preview.title
                 self.show(player: candidate, duration: seconds)
             }
@@ -469,7 +514,7 @@ final class TrimModel: ObservableObject {
         streamDeadline = nil
     }
 
-    private static func loadLocalCopy(for job: LoadJob, resuming position: PlaybackPosition? = nil) {
+    private static func loadLocalCopy(for job: LoadJob) {
         guard job.copy == nil else { return }
         let copy = CopyJob()
         job.copy = copy
@@ -493,7 +538,7 @@ final class TrimModel: ObservableObject {
                     DispatchQueue.main.async {
                         guard job.copy === copy else { return }
                         job.copyPercent = percent
-                        guard let editor = job.editor else { return }
+                        guard job.stream != .playing, let editor = job.editor else { return }
                         if editor.refreshing { editor.refreshPercent = percent } else { editor.phase = .preparing(percent) }
                     }
                 }
@@ -521,24 +566,20 @@ final class TrimModel: ObservableObject {
                 }
                 job.copy = nil
                 if prefetched === job { prefetched = nil }
+                let key = DownloadLink.key(job.url)
+                if finishing[key] === job { finishing[key] = nil }
                 if let playable, seconds.isFinite, seconds > 0 {
                     // Reopening the link reuses the finished local copy.
                     let stored = PreviewCache.store(file: playable, link: job.url, title: foundTitle)
-                    guard let editor = job.editor else {
+                    // The running stream must not jump to zero when its disk copy arrives.
+                    guard job.stream != .playing, let editor = job.editor else {
                         try? FileManager.default.removeItem(at: dir)
                         return
                     }
-                    job.stream = .unavailable
-                    editor.stopWatchingStream()
                     editor.title = foundTitle
-                    editor.show(player: AVPlayer(url: stored ?? playable), duration: seconds)
+                    editor.showCopy(stored ?? playable, duration: seconds, job: job)
                     if stored != nil { try? FileManager.default.removeItem(at: dir) }
                     else { editor.playingTempDir = dir }
-                    if let position {
-                        editor.seek(to: position.time)
-                        editor.clipEnd = position.clipEnd
-                        if position.wasPlaying { editor.player?.play() }
-                    }
                 } else {
                     try? FileManager.default.removeItem(at: dir)
                     guard let editor = job.editor else { return }
@@ -548,7 +589,7 @@ final class TrimModel: ObservableObject {
                         : (DownloadManager.friendlyDownloadError(in: log)
                            ?? tr("Не получилось открыть ролик для просмотра."))
                     let problem = CopyProblem(message: issue?.text ?? message, diskAccess: sawAuth && safariBlocked && issue == nil, issue: issue)
-                    if issue == nil && !sawAuth {
+                    if issue == nil && !sawAuth && job.stream != .playing {
                         DiagnosticReporter.noteDownloadFailure(category: "ошибка предпросмотра", source: job.url, log: log)
                     }
                     job.copyProblem = problem
@@ -643,7 +684,7 @@ final class TrimModel: ObservableObject {
     private func show(player: AVPlayer, duration seconds: Double) {
         refreshing = false
         duration = seconds.isFinite && seconds > 0 ? seconds : 0
-        if typedByUser, end > start + minimumGap {
+        if typedByUser, hasMinimumLength {
             // The times were typed in while the preview was being prepared: they stay.
             start = min(start, max(0, duration - minimumGap))
             end = min(end, duration)
@@ -651,8 +692,8 @@ final class TrimModel: ObservableObject {
             start = 0
             end = duration
         }
-        startText = ClipSection.clock(start)
-        endText = ClipSection.clock(end)
+        startText = ClipSection.mark(start)
+        endText = ClipSection.mark(end)
         current = 0
         removePlayer()
         self.player = player
@@ -662,6 +703,13 @@ final class TrimModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] status in self?.isPlaying = (status != .paused) }
         if duration > 0, let item = player.currentItem {
+            endObservation = NotificationCenter.default.publisher(for: AVPlayerItem.didPlayToEndTimeNotification, object: item)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self, weak item] _ in
+                    guard let self, let item, self.player?.currentItem === item,
+                          self.clipPlayback == .playing, !self.refreshing else { return }
+                    self.playClipFromStart()
+                }
             if (item.asset as? AVURLAsset)?.url.isFileURL == true {
                 bufferedRanges = [0..<duration]
             } else {
@@ -707,10 +755,6 @@ final class TrimModel: ObservableObject {
     private func tick(_ time: Double) {
         guard time.isFinite else { return }
         current = time
-        if let clipEnd, time >= clipEnd {
-            player?.pause()
-            self.clipEnd = nil
-        }
     }
 
     private func removePlayer() {
@@ -718,16 +762,25 @@ final class TrimModel: ObservableObject {
         timeObserver = nil
         playerObservation = nil
         bufferObservation = nil
+        endObservation = nil
         bufferedRanges = []
         player?.pause()
         player = nil
         isPlaying = false
-        clipEnd = nil
+        clipPlayback = .inactive
         if let playingTempDir { try? FileManager.default.removeItem(at: playingTempDir) }
         playingTempDir = nil
     }
 
     func shutdown() {
+        if let job, job.copy != nil || (job.stream == .waiting && job.copyProblem == nil) {
+            job.editor = nil
+            job.resumePosition = nil
+            Self.editingJob = nil
+            Self.finishing[DownloadLink.key(job.url)] = job
+            Self.loadLocalCopy(for: job)
+            self.job = nil
+        }
         reset()
         cancellables.removeAll()
     }
@@ -736,30 +789,51 @@ final class TrimModel: ObservableObject {
 
     func togglePlay() {
         guard let player else { return }
-        clipEnd = nil
-        if isPlaying { player.pause(); return }
-        if current >= duration - 0.05 { seek(to: 0) }
+        if player.timeControlStatus != .paused || clipPlayback == .playing {
+            if clipPlayback == .playing { clipPlayback = .paused }
+            player.pause()
+            return
+        }
+        if clipPlayback == .paused {
+            clipPlayback = .playing
+            if current < start || current >= end { seek(to: start) }
+        } else if current >= duration - 0.05 {
+            seek(to: 0)
+        }
         player.play()
     }
 
     func seek(to time: Double) {
         guard let player else { return }
         let t = min(max(0, time), duration)
+        if t < start || t >= end { clipPlayback = .inactive }
         current = t
         player.seek(to: CMTime(seconds: t, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
-    /// One button for the marked part: plays it (so it can be checked by ear before downloading),
-    /// pauses it, and carries on from where it stopped. After the end it starts again from the start mark.
+    /// A fresh preview starts at the mark. A pause within the loop resumes in place.
     func toggleClipPlayback() {
         guard let player, phase == .ready, sectionIsValid else { return }
-        if isPlaying {
-            player.pause()
-            return
+        if player.timeControlStatus != .paused || clipPlayback != .inactive {
+            togglePlay()
+        } else {
+            playClipFromStart()
         }
-        if current < start - 0.05 || current >= end - 0.05 { seek(to: start) }
-        clipEnd = end
+    }
+
+    private func playClipFromStart() {
+        guard let player, phase == .ready, sectionIsValid else { return }
+        clipPlayback = .playing
+        seek(to: start)
         player.play()
+    }
+
+    func clickTimeline(at time: Double) {
+        if time <= start, sectionIsValid {
+            playClipFromStart()
+        } else {
+            seek(to: time)
+        }
     }
 
     // MARK: Marking
@@ -776,13 +850,13 @@ final class TrimModel: ObservableObject {
     /// Dragging a handle: it stops against the other one.
     func dragStart(_ time: Double) {
         start = min(max(0, time), max(0, end - minimumGap))
-        startText = ClipSection.clock(start)
+        startText = ClipSection.mark(start)
         seek(to: start)
     }
 
     func dragEnd(_ time: Double) {
         end = max(min(duration, time), min(duration, start + minimumGap))
-        endText = ClipSection.clock(end)
+        endText = ClipSection.mark(end)
         seek(to: end)
     }
 
@@ -791,8 +865,8 @@ final class TrimModel: ObservableObject {
         if pushingEnd, s > end - minimumGap { end = duration }
         s = min(s, max(0, end - minimumGap))
         start = s
-        startText = ClipSection.clock(start)
-        endText = ClipSection.clock(end)
+        startText = ClipSection.mark(start)
+        endText = ClipSection.mark(end)
     }
 
     private func place(end newEnd: Double, pushingStart: Bool) {
@@ -800,8 +874,8 @@ final class TrimModel: ObservableObject {
         if pushingStart, e < start + minimumGap { start = 0 }
         e = max(e, min(duration, start + minimumGap))
         end = e
-        startText = ClipSection.clock(start)
-        endText = ClipSection.clock(end)
+        startText = ClipSection.mark(start)
+        endText = ClipSection.mark(end)
     }
 
     /// Typing a time: it counts at once (so «Скачать фрагмент» can be pressed right after typing).
@@ -835,7 +909,7 @@ final class TrimModel: ObservableObject {
     func stepFrame(_ direction: Int) {
         guard phase == .ready, let item = player?.currentItem else { return }
         player?.pause()
-        clipEnd = nil
+        clipPlayback = .inactive
         item.step(byCount: direction)
         current = min(max(0, item.currentTime().seconds), duration)
     }
@@ -860,6 +934,7 @@ final class TrimModel: ObservableObject {
         guard sectionIsValid else { return }
         commitStartText(); commitEndText()      // a time typed a moment ago and not confirmed yet
         guard sectionIsValid else { return }
+        let section = self.section
         let maxHeight = manager.selectedHeight(qualityHeight)
         let item = QueuedDownload(url: link, destination: destination, maxHeight: maxHeight,
                                   audioOnly: audioOnly, stripAudio: stripAudio,
@@ -874,6 +949,7 @@ final class TrimModel: ObservableObject {
             return
         }
         DownloadQueue.shared.submitUnlessDownloaded(item) { [weak self] in
+            guard self?.editingKey == DownloadLink.key(item.url) else { return }
             self?.duplicateNote = false
             self?.queuedNote = tr("Фрагмент добавлен в загрузки. Выбери ещё один или закрой окно")
             DispatchQueue.main.asyncAfter(deadline: .now() + 8) { self?.queuedNote = nil }
@@ -1099,7 +1175,7 @@ struct TrimView: View {
             TextField("", text: text, onCommit: commit)
                 .textFieldStyle(.roundedBorder)
                 .multilineTextAlignment(.center)
-                .frame(width: 74)
+                .frame(width: 96)
                 .font(.system(.body, design: .monospaced))
                 .focused($focusedTime, equals: field)
                 .onChange(of: text.wrappedValue) { _ in if focusedTime == field { edited() } }
@@ -1148,7 +1224,7 @@ struct TrimView: View {
 
     /// «Фрагмент: 1:53 · ≈ 38 МБ (весь ролик: 214 МБ)» — the size is a guess from the whole video's size.
     private var sizeText: String {
-        let length = ClipSection.clock(max(0, model.end - model.start))
+        let length = ClipSection.mark(model.section.length)
         var text = tr("Фрагмент:") + " " + length
         let height = (qualityHeight == 0 || !manager.availableHeights.contains(qualityHeight))
             ? manager.availableHeights.first : qualityHeight
@@ -1209,6 +1285,8 @@ private struct TrimTimeline: View {
     @ObservedObject private var languageSettings = LanguageSettings.shared   // texts below are looked up on every redraw
     @ObservedObject var model: TrimModel
     private let handleWidth: CGFloat = 12
+    private enum DragTarget { case start(Double), end(Double), playhead }
+    @State private var dragTarget: DragTarget?
 
     var body: some View {
         VStack(spacing: 4) {
@@ -1243,20 +1321,12 @@ private struct TrimTimeline: View {
                         .frame(width: 2, height: 30)
                         .offset(x: handleWidth / 2 + CGFloat(model.current) * scale - 1)
                         .allowsHitTesting(false)
-                    handle(at: model.start, scale: scale) { x in
-                        model.dragStart(Double((x - handleWidth / 2) / max(scale, 0.0001)))
-                    }
-                    handle(at: model.end, scale: scale) { x in
-                        model.dragEnd(Double((x - handleWidth / 2) / max(scale, 0.0001)))
-                    }
+                    handle(at: model.start, scale: scale)
+                    handle(at: model.end, scale: scale)
                 }
                 .frame(height: 34)
-                .coordinateSpace(name: "trimTrack")
                 .contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                    let t = Double((value.location.x - handleWidth / 2) / max(scale, 0.0001))
-                    model.seek(to: t)
-                })
+                .gesture(trackGesture(scale: max(scale, 0.0001)))
             }
             .frame(height: 34)
             HStack {
@@ -1272,13 +1342,43 @@ private struct TrimTimeline: View {
         }
     }
 
-    private func handle(at time: Double, scale: CGFloat, onDrag: @escaping (CGFloat) -> Void) -> some View {
+    private func trackGesture(scale: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                let delta = value.translation.width
+                if dragTarget == nil {
+                    // A plain click never shifts a mark, even on a very long video.
+                    guard abs(delta) >= 3 else { return }
+                    let x = value.startLocation.x - handleWidth / 2
+                    let nearStart = abs(x - CGFloat(model.start) * scale) <= handleWidth / 2
+                    let nearEnd = abs(x - CGFloat(model.end) * scale) <= handleWidth / 2
+                    // When a short selection hides one handle under the other, pull them apart.
+                    if nearStart && (!nearEnd || delta < 0) { dragTarget = .start(model.start) }
+                    else if nearEnd { dragTarget = .end(model.end) }
+                    else { dragTarget = .playhead }
+                }
+                switch dragTarget {
+                case .start(let initial): model.dragStart(initial + Double(delta / scale))
+                case .end(let initial): model.dragEnd(initial + Double(delta / scale))
+                case .playhead: model.seek(to: Double((value.location.x - handleWidth / 2) / scale))
+                case nil: break
+                }
+            }
+            .onEnded { value in
+                defer { dragTarget = nil }
+                guard dragTarget == nil else { return }
+                let x = value.startLocation.x - handleWidth / 2
+                let onStart = abs(x - CGFloat(model.start) * scale) <= handleWidth / 2
+                model.clickTimeline(at: onStart ? model.start : Double(x / scale))
+            }
+    }
+
+    private func handle(at time: Double, scale: CGFloat) -> some View {
         RoundedRectangle(cornerRadius: 3)
             .fill(Color(nsColor: .controlBackgroundColor))
             .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(Color.accentColor, lineWidth: 1.5))
             .frame(width: handleWidth, height: 24)
             .offset(x: CGFloat(time) * scale)
-            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("trimTrack")).onChanged { onDrag($0.location.x) })
     }
 }
 

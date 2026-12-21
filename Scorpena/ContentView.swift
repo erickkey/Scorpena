@@ -527,8 +527,18 @@ struct ContentView: View {
     private static let appVersionString: String? =
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
 
-    /// Shown once, the first time a given version launches. Add a new entry
-    /// with every release that has user-visible changes.
+    /// Short releases use the existing success dialog. Only entries in
+    /// changelog below open a separate window automatically at launch.
+    static let updateSummaries: [String: String] = [
+        "3.2.7": "Повышена стабильность работы и исправлены ошибки.",
+    ]
+
+    /// The Help menu and the version in About still open the release notes.
+    static func changelogItems(for version: String) -> [String] {
+        if let summary = updateSummaries[version] { return [summary] }
+        return changelog[version] ?? []
+    }
+
     /// A festive heading (and a line under it) shown above the list for versions that have one.
     static let changelogHeadlines: [String: (intro: String, name: String, subtitle: String)] = [
         "3.1.1": ("Встречайте! Новое название и новый дизайн!",
@@ -1819,7 +1829,7 @@ private struct WhatsNewList: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 10) {
-                let items = ContentView.changelog[version] ?? []
+                let items = ContentView.changelogItems(for: version)
                 ForEach(Array(items.enumerated()), id: \.offset) { index, item in
                     if item.hasPrefix("## ") {
                         Text(tr(String(item.dropFirst(3))))

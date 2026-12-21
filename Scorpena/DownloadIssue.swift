@@ -53,6 +53,10 @@ struct DownloadIssue: Equatable {
         }
     }
 
+    static func forbidden(_ link: String) -> DownloadIssue {
+        .init("%@ отклонил скачивание. Если включён VPN, попробуй выключить его и повторить скачивание.", argument: DownloadManager.siteName(link))
+    }
+
     static func classify(_ log: String, link: String, canChangeQuality: Bool = true) -> DownloadIssue? {
         let last = log.range(of: "ERROR:", options: [.backwards, .caseInsensitive]).map { String(log[$0.upperBound...]) } ?? log
         let l = last.lowercased()
@@ -89,8 +93,10 @@ struct DownloadIssue: Equatable {
         if has("private video", "video is private", "video is password protected") { return .init("Это закрытое видео.") }
         if has("video has been removed", "video has been deleted", "video was removed", "video was deleted", "removed by the uploader") { return .init("Видео удалено.") }
         if DownloadManager.isBotCheck(l), DownloadManager.isYouTubeLink(link) { return .init("YouTube запросил проверку и не дал скачать видео. Повтори скачивание позже или попробуй без VPN, если он включён.") }
-        if has("http error 403", "403 forbidden") {
-            return .init("%@ отклонил скачивание. В разделе «Дополнительно» нажми «Проверить сейчас». Scorpena поищет обновления загрузчика. Затем повтори скачивание.", argument: DownloadManager.siteName(link))
+        if has("http error 403", "http 403", "403 forbidden") ||
+            (has("ffmpeg exited with code") && log.range(of: #"(?:HTTP error|Server returned) 403\b"#,
+                                                      options: [.regularExpression, .caseInsensitive]) != nil) {
+            return forbidden(link)
         }
         if let live = liveIssue(in: log, failed: true) { return live }
         if has("video unavailable", "this video is not available") { return .init("Видео сейчас недоступно.") }

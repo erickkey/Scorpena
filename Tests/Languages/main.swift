@@ -7,8 +7,17 @@ if AppSupport.isReal { print("FAIL  run the tests with Scripts/test.sh (they nee
 var fails = 0
 func check(_ ok: Bool, _ what: String) { print(ok ? "ok   " : "FAIL ", what); if !ok { fails += 1 } }
 
+let summary = "Повышена стабильность работы и исправлены ошибки."
+check(ContentView.updateSummaries["3.2.7"] == summary && ContentView.changelog["3.2.7"] == nil,
+      "3.2.7 uses the update dialog without a second automatic window")
+check(ContentView.changelogItems(for: "3.2.7") == [summary], "manually opened release notes show the same summary")
+check(ContentView.updateSummaries["3.2.6"] == nil && ContentView.changelogItems(for: "3.2.6") == ContentView.changelog["3.2.6"],
+      "previous release notes are unchanged")
+var translatedSummaries = Set<String>()
 for language in AppLanguage.allCases {
     LanguageSettings.shared.language = language
+    let localized = tr(summary)
+    check(!localized.isEmpty && translatedSummaries.insert(localized).inserted, "\(language.rawValue): localized update summary")
     check(tr("Закрыть") != "" && trf("Новая версия %@ не прошла проверку, оставил %@.", "3.2", "3.1").contains("3.2"),
           "\(language.rawValue): translated text keeps its placeholders")
 }

@@ -6,6 +6,7 @@
 #
 # Usage:
 #   Scripts/package.sh [/path/to/Scorpena.app] [output-dir]
+#   SCORPENA_LEGACY_DMG=1 also builds VideoDownloader.dmg for versions up to 2.1.
 #
 # With no path, the newest Scorpena.app in DerivedData is used.
 # Output defaults to ~/Desktop.
@@ -107,9 +108,8 @@ echo "→ $DMG"
 
 # ---- legacy dmg for apps that are already installed ----------------------------
 # Versions up to 2.1 update themselves from releases/latest/download/VideoDownloader.dmg
-# and look for VideoDownloader.app inside it. Keep that asset (same app, old folder
-# name) next to Scorpena.dmg so they can still reach this version.
-if [ "$NAME" = "Scorpena" ]; then
+# and look for VideoDownloader.app inside it. This extra image is opt-in since 3.2.7.
+if [ "$NAME" = "Scorpena" ] && [ "${SCORPENA_LEGACY_DMG:-0}" = "1" ]; then
     mkdir "$LEGACY_STAGE"
     ditto "$APP" "$LEGACY_STAGE/VideoDownloader.app"
     codesign --verify --deep --strict "$LEGACY_STAGE/VideoDownloader.app" \

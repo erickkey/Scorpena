@@ -67,6 +67,8 @@ check(VideoStreamSelection.formatSelector(height: 1088, exact: true, stripAudio:
 let clip = ClipSection(start: 3, end: 12)
 check(clip.length == 9, "clip length")
 check(clip.fileTag == "0.03-0.12", "clip file tag \(clip.fileTag)")
+check(ClipSection.mark(3599.999) == "1:00:00" && ClipSection.mark(3601.1) == "1:00:01.10", "fractional times across an hour")
+check(ClipSection(start: 3.41, end: 4.62).ytDlpValue == "*3.41-4.62", "fractional marks go to yt-dlp unchanged")
 
 // --- queue: parts of one video are different downloads
 func item(_ section: ClipSection?) -> QueuedDownload {
@@ -74,6 +76,17 @@ func item(_ section: ClipSection?) -> QueuedDownload {
                    audioOnly: false, stripAudio: false, videoFormat: .mp4, audioFormat: .mp3, section: section)
 }
 let queue = DownloadQueue.shared
+let firstShort = item(ClipSection(start: 1.10, end: 1.40))
+let secondShort = item(ClipSection(start: 1.15, end: 1.45))
+check(firstShort.settingsKey != secondShort.settingsKey, "distinct short clips have distinct filenames and history keys")
+check(firstShort.settingsKey == item(ClipSection(start: 1.10001, end: 1.39999)).settingsKey, "sub-centisecond jitter is ignored")
+let caseLinks = ["https://example.invalid/Video", "https://example.invalid/video"]
+for link in caseLinks {
+    for short in [firstShort, secondShort] {
+        DownloadHistory.shared.record(url: link, audioOnly: false, ytDlp: nil, cookieArgs: [], settingsKey: short.settingsKey)
+    }
+}
+check(DownloadHistory.shared.items.filter { caseLinks.contains($0.url) }.count == 4, "history keeps two clips of each case-sensitive video")
 queue.submit(item(ClipSection(start: 1, end: 5)))
 check(queue.isActive(url: item(nil).url, audioOnly: false, section: ClipSection(start: 1, end: 5)), "same clip is active")
 check(!queue.isActive(url: item(nil).url, audioOnly: false, section: ClipSection(start: 6, end: 9)), "another clip is NOT active")
@@ -182,7 +195,44 @@ check(DownloadIssue.classify("ERROR: Video unavailable", link: "")?.countries.is
 check(DownloadIssue.classify("ERROR: [vimeo] Unable to download: HTTP Error 403", link: "https://vimeo.com/1")?.argument == "Vimeo", "a 403 names the origin site")
 
 // Automatic diagnostics must identify the failed entry even when two videos fail in the same way.
+let ffmpegLog = """
+[https @ 0x1234] HTTP error 503 Service Unavailable
+Error opening input file https://media.invalid/?token=secret
+Error opening output file /Users/example/private.mov
+Conversion failed!
+ERROR: ffmpeg exited with code 1
+"""
+let clipPage = "https://example.invalid/watch/123"
+let clipError = DiagnosticReporter.downloadFailureReport(category: "FFmpeg", source: clipPage, log: ffmpegLog,
+    section: ClipSection(start: 1809, end: 1810))
+let otherCut = DiagnosticReporter.downloadFailureReport(category: "FFmpeg", source: clipPage, log: ffmpegLog,
+    section: ClipSection(start: 3601.25, end: 3601.55))
+check(clipError.details.contains("Фрагмент 30:09–30:10") && otherCut.details.contains("1:00:01.25–1:00:01.55")
+      && otherCut.cause == clipError.cause, "report exact marks without resetting the per-video error cap")
+let exitOnly = DiagnosticReporter.downloadFailureReport(category: "FFmpeg", source: clipPage,
+    log: "ERROR: ffmpeg exited with code 1")
+check(exitOnly.details.hasSuffix("ffmpeg exited with code 1") && !exitOnly.details.contains("Фрагмент")
+      && exitOnly.cause != clipError.cause, "no guessed details when FFmpeg gave no additional cause")
+check(clipError.details.contains("HTTP error 503") && clipError.details.contains("ffmpeg exited with code 1"),
+      "the FFmpeg cause survives the generic exit code")
+check(!["secret", "/Users/", "0x1234", "media.invalid"].contains(where: clipError.details.contains),
+      "FFmpeg diagnostics exclude private paths, network parameters and memory addresses")
+let conversion = DiagnosticReporter.downloadFailureReport(category: "конвертация H.264", source: clipPage,
+    log: "[out#0/mp4 @ 0xaaaa] Error writing trailer: No space left on device\nConversion failed!")
+check(conversion.details.contains("No space left on device"), "direct FFmpeg errors without an ERROR prefix")
 let media403 = "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+let forbiddenLink = "https://www.youtube.com/watch?v=AbC123xYz_9"
+check(DownloadIssue.classify("[https @ 0x1234] HTTP error 403 Forbidden\nERROR: ffmpeg exited with code 1", link: forbiddenLink) ==
+      DownloadIssue.forbidden(forbiddenLink), "a clip gets the same 403 recovery")
+check(DownloadIssue.classify("WARNING: HTTP error 403 Forbidden\nERROR: No space left on device", link: forbiddenLink) !=
+      DownloadIssue.forbidden(forbiddenLink), "an earlier warning does not hide a disk failure")
+check(DownloadIssue.classify(media403, link: forbiddenLink)?.text ==
+      "YouTube отклонил скачивание. Если включён VPN, попробуй выключить его и повторить скачивание.", "403 no longer asks for a manual update")
+let recovery = "Ответов 403: 2 · mp4 · 720p · yt-dlp: актуальная версия 1"
+let recoveredReport = DiagnosticReporter.downloadFailureReport(category: "403 от сайта", source: forbiddenLink, log: media403,
+                                                              section: firstShort.section, recovery: recovery)
+check(recoveredReport.details.contains(recovery) && recoveredReport.details.contains("Фрагмент 0:01.10–0:01.40") &&
+      recoveredReport.cause == report403(forbiddenLink).cause, "403 details preserve the per-video report limit")
 func report403(_ page: String) -> (details: String, cause: String) {
     DiagnosticReporter.downloadFailureReport(category: "403 от сайта", source: page, log: media403)
 }

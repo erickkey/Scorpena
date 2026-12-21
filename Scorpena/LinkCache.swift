@@ -1,6 +1,13 @@
 import Foundation
 import CryptoKit
 
+// Old non-YouTube keys lost the original case. A lower-case URL must never inherit
+// a preview stored for a different video. YouTube IDs were already case-sensitive.
+private func cacheIdentity(_ link: String) -> String {
+    let key = DownloadLink.key(link)
+    return DownloadManager.isYouTubeLink(key) ? key : "v2:" + key
+}
+
 /// What was found out about a link a short while ago (its title, qualities, sizes and length), kept for
 /// a day in a small file — like the history. Pasting the same link again in any window does not
 /// ask the site again.
@@ -26,7 +33,7 @@ enum ProbeCache {
     }()
 
     private static func key(_ url: String) -> String {
-        DownloadLink.key(url)
+        cacheIdentity(url)
     }
 
     /// Main thread only.
@@ -106,7 +113,7 @@ enum PreviewCache {
     }
 
     private static func key(_ link: String) -> String {
-        let digest = SHA256.hash(data: Data(DownloadLink.key(link).utf8))
+        let digest = SHA256.hash(data: Data(cacheIdentity(link).utf8))
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 

@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 
 guard !AppSupport.isReal else {
     print("FAIL  run with Scripts/test.sh to keep the real queue untouched")
@@ -149,6 +150,29 @@ case "$*" in
     *chrome*browser-test*) printf 'https://example.invalid/one\\tOne\\tPlaylist\\n'; exit 0 ;;
     *browser-test*) echo "ERROR: Please log in to see this playlist" >&2; exit 1 ;;
     *playlist-higher-only*) printf 'original 1080p' > "$stage/1920x1080 higher.mkv"; exit $? ;;
+    *test-forbidden-*)
+        count="$SCORPENA_SUPPORT_DIR/$(basename "$argument")"
+        echo "$*" >> "$count"
+        case "$argument" in
+            *fresh) if [ "$(wc -l < "$count")" -ge 2 ]; then write_video "$@"; exit 0; fi ;;
+            *updated) if [ "$(wc -l < "$count")" -ge 3 ]; then write_video "$@"; exit 0; fi ;;
+        esac
+        echo "ERROR: unable to download video data: HTTP Error 403: Forbidden" >&2
+        exit 1 ;;
+    *test-cancel-save*) printf 'cancelled' > "$stage/cancel-save.mkv"; exit $? ;;
+    *clip-test-*)
+        count="$SCORPENA_SUPPORT_DIR/${argument##*/}"
+        echo "$*" >> "$count"
+        case "$argument" in
+            *retry) if [ "$(wc -l < "$count")" -gt 1 ]; then write_video "$@"; exit 0; fi ;;
+            *disk) echo 'Error writing trailer: No space left on device' >&2 ;;
+            *media) cp "$SCORPENA_SUPPORT_DIR/source.mkv" "$stage/clip.mkv"; exit $? ;;
+            *aac) cp "$SCORPENA_SUPPORT_DIR/aac.mp4" "$stage/aac.mp4"; exit $? ;;
+            *shifted) cp "$SCORPENA_SUPPORT_DIR/shifted.mkv" "$stage/shifted.mkv"; exit $? ;;
+            *) echo '[https @ 0x1234] HTTP error 503 Service Unavailable' >&2 ;;
+        esac
+        printf 'ERROR: ffmpeg exited with code 1' >&2
+        exit 1 ;;
     *video-one*|*recovery-video*) write_video "$@"; exit 0 ;;
     *video-two*) if [ -f "$(dirname "$0")/allow-second" ]; then write_video "$@"; exit 0; fi ;;
 esac
@@ -161,6 +185,12 @@ let probe = AppSupport.folder.appendingPathComponent("test-ffmpeg")
 try """
 #!/bin/sh
 case "$*" in
+    *cancel-save*)
+        touch "$SCORPENA_SUPPORT_DIR/probing"
+        sleep 0.3
+        echo '  Stream #0:0: Video: h264, yuv420p, 320x180' >&2
+        touch "$SCORPENA_SUPPORT_DIR/probed"
+        exit 1 ;;
     *"-vf scale=-2:"*"min(ih,720)"*)
         for output do :; done
         printf 'scaled 1280x720' > "$output"; exit $? ;;
@@ -298,3 +328,128 @@ check((try? String(contentsOf: scaledFile)) == "scaled 1280x720",
       "the playlist delivers the resized video and names it with its final resolution")
 check(!fm.fileExists(atPath: newFolder.appendingPathComponent("1920x1080 higher.mkv").path),
       "the larger source is not delivered alongside the requested file")
+
+let clipManager = DownloadManager()
+clipManager.tracksUnfinished = false
+clipManager.recordsHistory = false
+let marks = ClipSection(start: 1809, end: 1810)
+clipManager.start(urlString: "https://example.invalid/test-cancel-save", destination: newFolder, maxHeight: 720, videoFormat: .mkv)
+check(waitFor { fm.fileExists(atPath: AppSupport.folder.appendingPathComponent("probing").path) }, "cancel during the save probe")
+clipManager.cancel()
+check(clipManager.phase == .cancelled, "cancel takes effect while the probe is still running")
+check(waitFor { fm.fileExists(atPath: AppSupport.folder.appendingPathComponent("probed").path) }, "the late probe returns")
+RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+check(clipManager.phase == .cancelled && !fm.fileExists(atPath: newFolder.appendingPathComponent("cancel-save.mkv").path),
+      "the late result cannot deliver a cancelled file")
+
+for (test, attempts, success) in [("fresh", 2, true), ("updated", 3, true), ("current", 2, false),
+                                   ("offline", 2, false), ("still-blocked", 3, false), ("cancelled", 2, false)] {
+    var checks = 0
+    var pending: ((ToolAutoUpdater.Outcome) -> Void)?
+    let download = DownloadManager { _, _, done in
+        checks += 1
+        switch test {
+        case "current": done(.upToDate("1"))
+        case "offline": done(.offline)
+        case "cancelled": pending = done
+        default: done(.updated(from: "1", to: "2"))
+        }
+    }
+    download.tracksUnfinished = false
+    download.recordsHistory = false
+    let name = "test-forbidden-" + test
+    let url = "https://example.invalid/" + name
+    download.start(urlString: url, destination: newFolder, maxHeight: 180, videoFormat: .mkv,
+                   section: ClipSection(start: 3.41, end: 4.62), exactHeight: true)
+    if test == "cancelled" {
+        check(waitFor { pending != nil }, "403 check in progress")
+        download.cancel()
+        pending?(.updated(from: "1", to: "2"))
+        check(download.phase == .cancelled, "an update completion cannot restart a cancelled job")
+    }
+    check(waitFor { !download.isRunning }, "403 handling finished: " + test)
+    let calls = try String(contentsOf: AppSupport.folder.appendingPathComponent(name)).split(separator: "\n")
+    check(checks == (test == "fresh" ? 0 : 1) && calls.count == attempts, "bounded 403 retries: " + test)
+    check(Set(calls).count == 1 && calls[0].contains("*3.41-4.62") && calls[0].contains("height=180"),
+          "403 retries preserve section and exact quality: " + test)
+    if test != "cancelled" {
+        check(download.phase == (success ? .finished : .failed(DownloadIssue.forbidden(url).text)), "403 result: " + test)
+    }
+}
+
+// No _internal folder here: the first check completes asynchronously without network.
+let updater = ToolAutoUpdater()
+var completions = 0
+var starts = 0
+for _ in 0..<3 {
+    updater.updateNow(ytDlp: downloader.path, knownVersion: nil, onStage: { _ in starts += 1 }) { outcome in
+        if case .failed = outcome { completions += 1 }
+    }
+}
+check(waitFor { completions == 3 } && starts == 1, "concurrent checks share one result and release all waiters")
+
+// Exercise the real MKV → MP4 path with the build's FFmpeg when available.
+if let ffmpeg = ProcessInfo.processInfo.environment["SCORPENA_TEST_FFMPEG"] {
+    let fixture = Process()
+    fixture.executableURL = URL(fileURLWithPath: ffmpeg)
+    fixture.arguments = ["-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25",
+                         "-f", "lavfi", "-i", "sine=sample_rate=48000", "-t", "1",
+                         "-c:v", "libx264", "-c:a", "libvorbis", AppSupport.folder.appendingPathComponent("source.mkv").path]
+    try fixture.run()
+    fixture.waitUntilExit()
+    check(fixture.terminationStatus == 0, "test video with Vorbis pre-roll")
+    UserDefaults.standard.register(defaults: ["ffmpegPath": ffmpeg])
+    let mediaManager = DownloadManager()
+    mediaManager.tracksUnfinished = false
+    mediaManager.recordsHistory = false
+    mediaManager.start(urlString: "https://example.invalid/clip-test-media", destination: newFolder,
+                       maxHeight: nil, videoFormat: .mp4, section: marks)
+    check(waitFor { !mediaManager.isRunning } && mediaManager.phase == .finished, "one-second clip saved")
+    let asset = AVURLAsset(url: newFolder.appendingPathComponent("clip.mp4"))
+    let frames = AVAssetImageGenerator(asset: asset)
+    frames.requestedTimeToleranceBefore = .zero
+    frames.requestedTimeToleranceAfter = .zero
+    check((try? frames.copyCGImage(at: .zero, actualTime: nil)) != nil, "first frame available at exactly zero")
+    check(asset.tracks(withMediaType: .audio).count == 1 && abs(asset.duration.seconds - 1) < 0.04, "sound and length preserved")
+    func runFFmpeg(_ arguments: [String]) throws -> String {
+        let process = Process(), pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: ffmpeg)
+        process.arguments = ["-nostdin", "-hide_banner"] + arguments
+        process.standardError = pipe
+        try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        check(process.terminationStatus == 0, "FFmpeg fixture or inspection succeeded")
+        return String(decoding: data, as: UTF8.self)
+    }
+    let aac = AppSupport.folder.appendingPathComponent("aac.mp4")
+    let shifted = AppSupport.folder.appendingPathComponent("shifted.mkv")
+    _ = try runFFmpeg(["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25", "-f", "lavfi", "-i",
+                       "sine=sample_rate=48000", "-t", "1", "-c:v", "libx264", "-c:a", "aac", aac.path])
+    _ = try runFFmpeg(["-i", aac.path, "-c", "copy", shifted.path])
+    func startsAtZero(_ url: URL) throws -> Bool {
+        let log = try runFFmpeg(["-copyts", "-i", url.path, "-vf", "showinfo", "-frames:v", "1", "-f", "null", "-"])
+        return log.contains("Audio:") && log.range(of: #"n:\s*0\s+pts:\s*0\s+pts_time:0\s"#, options: .regularExpression) != nil
+    }
+    let delayed = try startsAtZero(shifted)
+    check(!delayed, "the baseline MKV has a first-frame delay")
+    for (name, stem) in [("media", "clip"), ("aac", "aac"), ("shifted", "shifted")] {
+        mediaManager.start(urlString: "https://example.invalid/clip-test-" + name, destination: newFolder,
+                           maxHeight: nil, videoFormat: .mkv, section: marks)
+        check(waitFor { !mediaManager.isRunning } && mediaManager.phase == .finished, "MKV clip saved: " + name)
+        let available = try startsAtZero(newFolder.appendingPathComponent(stem + ".mkv"))
+        check(available, "MKV first frame at zero with audio: " + name)
+    }
+}
+for (test, attempts) in [("retry", 2), ("twice", 2), ("disk", 1), ("whole", 1)] {
+    let name = "clip-test-" + test
+    clipManager.start(urlString: "https://example.invalid/" + name, destination: newFolder, maxHeight: 720,
+                      videoFormat: .mkv, section: test == "whole" ? nil : marks)
+    check(waitFor { !clipManager.isRunning }, "clip test completed: " + test)
+    let calls = try String(contentsOf: AppSupport.folder.appendingPathComponent(name)).split(separator: "\n")
+    check(calls.count == attempts, "bounded FFmpeg retries: " + test)
+    if attempts == 2 {
+        check(calls[0] == calls[1] && calls[1].contains("*1809.00-1810.00"), "the exact request is retried")
+    }
+    check((clipManager.phase == .finished) == (test == "retry"), "final state: " + test)
+}

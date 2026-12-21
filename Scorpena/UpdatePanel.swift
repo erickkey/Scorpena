@@ -143,8 +143,8 @@ private struct UpdatePanelView: View {
             return tr("Убеждаюсь, что всё скачалось без повреждений.")
         case .installing:
             return tr("Сейчас программа перезапустится.")
-        case .finished:
-            return ""
+        case .finished(let version):
+            return ContentView.updateSummaries[version].map(tr) ?? ""
         case .rolledBack:
             return tr("Обновление не установилось. Сейчас работает прежняя версия.")
         case .failed(let reason):

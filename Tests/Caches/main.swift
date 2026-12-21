@@ -12,8 +12,12 @@ func check(_ ok: Bool, _ what: String) { print(ok ? "ok   " : "FAIL ", what); if
 let link = "https://test.invalid/watch?v=cache-test-" + UUID().uuidString
 check(ProbeCache.lookup(link) == nil, "probe cache: nothing yet")
 ProbeCache.store(link, title: "Тест", heights: [1080, 720], sizes: [1080: 5_000_000, 720: 2_000_000], duration: 61)
-let hit = ProbeCache.lookup("  " + link.uppercased() + " ")
-check(hit?.title == "Тест" && hit?.heights == [1080, 720] && hit?.duration == 61, "probe cache: answers the same link (any case, with spaces)")
+let alias = link.replacingOccurrences(of: "https://test.invalid", with: "HTTPS://TEST.INVALID")
+let differentID = link.replacingOccurrences(of: "cache-test", with: "Cache-test")
+let differentPath = link.replacingOccurrences(of: "/watch", with: "/Watch")
+let hit = ProbeCache.lookup("  " + alias + " ")
+check(hit?.title == "Тест" && hit?.heights == [1080, 720] && hit?.duration == 61, "probe cache: host case and surrounding spaces don't matter")
+check(ProbeCache.lookup(differentID) == nil && ProbeCache.lookup(differentPath) == nil, "query and path keep their case")
 
 let copy = FileManager.default.temporaryDirectory.appendingPathComponent("cache-test-\(UUID().uuidString).mp4")
 try! Data("not a real video".utf8).write(to: copy)
@@ -21,6 +25,8 @@ check(PreviewCache.lookup(link) == nil, "preview cache: nothing yet")
 let stored = PreviewCache.store(file: copy, link: link, title: "Тест")
 check(stored != nil && FileManager.default.fileExists(atPath: stored!.path), "preview cache: the copy is moved in")
 check(PreviewCache.lookup(link)?.title == "Тест", "preview cache: found again")
+check(PreviewCache.lookup(alias)?.file == stored && PreviewCache.lookup(differentID) == nil &&
+      PreviewCache.lookup(differentPath) == nil, "preview cache never returns a different video")
 func setUseDate(of file: URL, to date: Date) throws {
     let meta = file.deletingPathExtension().appendingPathExtension("json")
     var entry = try JSONSerialization.jsonObject(with: Data(contentsOf: meta)) as! [String: Any]
