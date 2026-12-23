@@ -9,6 +9,61 @@ import SwiftUI
 var failures = 0
 func check(_ ok: Bool, _ what: String) { print(ok ? "ok   " : "FAIL ", what); if !ok { failures += 1 } }
 
+// Exercise the real handoff and cleanup paths without downloading or installing anything.
+do {
+    let fm = FileManager.default
+    let root = AppSupport.folder
+    let temporary = root.appendingPathComponent("CFNetworkDownload_fixture.tmp")
+    let payload = Data("fixture DMG".utf8)
+    let destination = try AppInstaller.prepareDownloadDestination()
+    let directory = destination.deletingLastPathComponent()
+    guard directory.deletingLastPathComponent().standardizedFileURL == root.standardizedFileURL else {
+        fatalError("installer must use the isolated test folder")
+    }
+    let marker = directory.appendingPathComponent("in-progress")
+    try Data().write(to: marker)
+    func runToolUpdate(whileKeeping file: URL) throws {
+        let tool = try ToolAutoUpdater.DownloadWorkspace()
+        defer { tool.remove() }
+        try Data("fixture ZIP".utf8).write(to: tool.archive)
+        check(fm.fileExists(atPath: file.path), "starting a tool update preserves \(file.lastPathComponent)")
+    }
+    try runToolUpdate(whileKeeping: marker)
+    check(fm.fileExists(atPath: marker.path), "finishing a tool update preserves an in-progress app update")
+    try payload.write(to: temporary)
+    try AppInstaller.saveDownload(from: temporary, to: destination)
+    try runToolUpdate(whileKeeping: destination)
+    check(try Data(contentsOf: destination) == payload, "tool cleanup preserves the downloaded DMG")
+
+    // Simulate the missing parent from the 3.2.6 report after the network request started.
+    let next = try AppInstaller.prepareDownloadDestination()
+    try payload.write(to: temporary)
+    try fm.removeItem(at: directory)
+    try AppInstaller.saveDownload(from: temporary, to: next)
+    check(try Data(contentsOf: next) == payload && !fm.fileExists(atPath: temporary.path),
+          "the completed download survives a missing destination folder without another request")
+
+    let first = try ToolAutoUpdater.DownloadWorkspace()
+    defer { first.remove() }
+    let second = try ToolAutoUpdater.DownloadWorkspace()
+    defer { second.remove() }
+    try Data().write(to: second.archive)
+    first.remove()
+    check(!fm.fileExists(atPath: first.archive.deletingLastPathComponent().path) && fm.fileExists(atPath: second.archive.path),
+          "tool cleanup only removes its own temporary directory")
+    let missingDestination = try AppInstaller.prepareDownloadDestination()
+    do {
+        try AppInstaller.saveDownload(from: temporary, to: missingDestination)
+        check(false, "a missing source must fail the update")
+    } catch {
+        let message = AppInstaller.friendlyMessage(for: error)
+        check(!fm.fileExists(atPath: missingDestination.path), "a missing source cannot create a fake DMG")
+        check(!message.isEmpty && !message.contains(temporary.lastPathComponent), "the panel hides network temporary file names")
+    }
+} catch {
+    check(false, "overlapping updates: \(error)")
+}
+
 // --- link hints (the same line under every link field)
 check(ContentView.linkHint("") == nil, "empty link: no hint")
 check(ContentView.linkHint("привет мир")?.text.contains("не ссылка") == true, "garbage: «не ссылка»")

@@ -152,6 +152,23 @@ final class ToolAutoUpdater {
 
     // MARK: Update flow (background queue)
 
+    /// AppInstaller may be using its Update directory at the same time.
+    /// Each yt-dlp archive owns only its own temporary directory.
+    struct DownloadWorkspace {
+        let archive: URL
+
+        init() throws {
+            let fm = FileManager.default
+            let directory = fm.temporaryDirectory.appendingPathComponent("scorpena-yt-dlp-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: directory, withIntermediateDirectories: false)
+            archive = directory.appendingPathComponent("yt-dlp_macos.zip")
+        }
+
+        func remove() {
+            try? FileManager.default.removeItem(at: archive.deletingLastPathComponent())
+        }
+    }
+
     /// Starting a yt-dlp that macOS hasn't seen yet takes ~8 s once, so the
     /// installed version is passed in when it's already known and launches are
     /// kept to a minimum.
@@ -193,11 +210,15 @@ final class ToolAutoUpdater {
 
         // 1. download + checksum
         stage?(.downloading)
-        let download = supportDir.appendingPathComponent("Update", isDirectory: true)
-        try? fm.removeItem(at: download)
-        try? fm.createDirectory(at: download, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: download) }
-        let zip = download.appendingPathComponent("yt-dlp_macos.zip")
+        let workspace: DownloadWorkspace
+        do {
+            workspace = try DownloadWorkspace()
+        } catch {
+            log("could not create yt-dlp download directory: \(error.localizedDescription)")
+            return .failed
+        }
+        defer { workspace.remove() }
+        let zip = workspace.archive
         let base = "https://github.com/yt-dlp/yt-dlp/releases/download/\(latest)/"
         guard Self.download(URL(string: base + "yt-dlp_macos.zip")!, to: zip, timeout: 300) else {
             log("download failed")

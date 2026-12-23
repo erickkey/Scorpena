@@ -21,10 +21,8 @@ enum AppInstaller {
 
     static var currentAppURL: URL { Bundle.main.bundleURL }
 
-    private static let supportDir: URL = {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return base.appendingPathComponent("VideoDownloader", isDirectory: true)
-    }()
+    private static let supportDir = AppSupport.folder
+    // Reserved for the app installer, including its mount point and relaunch script.
     private static var updateDir: URL { supportDir.appendingPathComponent("Update", isDirectory: true) }
     private static var stagingURL: URL {
         currentAppURL.deletingLastPathComponent().appendingPathComponent(".Scorpena-update.app")
@@ -67,10 +65,18 @@ enum AppInstaller {
             default: break
             }
         }
-        if (error as? CocoaError)?.code == .fileWriteOutOfSpace {
+        switch (error as? CocoaError)?.code {
+        case .fileWriteOutOfSpace:
             return tr("Не хватает места на диске. Освободи около 1 ГБ и попробуй снова.")
+        case .fileNoSuchFile, .fileReadNoSuchFile:
+            return tr("Не получилось скачать файл. Попробуй ещё раз.")
+        case .fileWriteNoPermission, .fileWriteVolumeReadOnly, .fileWriteFileExists:
+            return tr("Не получилось скопировать обновление. Проверь свободное место и доступ к папке программы.")
+        default:
+            // The panel already offers a manual download. Do not expose local
+            // paths or a CFNetwork temporary filename in a system error.
+            return ""
         }
-        return (error as NSError).domain == NSCocoaErrorDomain ? error.localizedDescription : ""
     }
 
     /// The update needs roughly the download plus an unpacked copy.
@@ -87,12 +93,24 @@ enum AppInstaller {
 
     // MARK: Download
 
-    static func download(from url: URL, progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
+    static func prepareDownloadDestination() throws -> URL {
         let fm = FileManager.default
         try fm.createDirectory(at: updateDir, withIntermediateDirectories: true)
         let destination = updateDir.appendingPathComponent("Scorpena.dmg")
         try? fm.removeItem(at: destination)
+        return destination
+    }
 
+    static func saveDownload(from temporaryFile: URL, to destination: URL) throws {
+        // URLSession owns the temporary file until this callback returns. Restore a
+        // missing parent here so the completed download can be kept without a retry.
+        let fm = FileManager.default
+        try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.moveItem(at: temporaryFile, to: destination)
+    }
+
+    static func download(from url: URL, progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
+        let destination = try prepareDownloadDestination()
         let delegate = DownloadDelegate(destination: destination, progress: progress)
         let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
@@ -272,7 +290,7 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate, @unc
             return
         }
         do {
-            try FileManager.default.moveItem(at: location, to: destination)
+            try AppInstaller.saveDownload(from: location, to: destination)
             finish(.success(destination))
         } catch {
             finish(.failure(error))

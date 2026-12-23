@@ -531,6 +531,7 @@ struct ContentView: View {
     /// changelog below open a separate window automatically at launch.
     static let updateSummaries: [String: String] = [
         "3.2.7": "Повышена стабильность работы и исправлены ошибки.",
+        "3.2.8": "Исправлен критический баг с обновлением.",
     ]
 
     /// The Help menu and the version in About still open the release notes.
@@ -2286,7 +2287,14 @@ final class UpdateChecker: ObservableObject {
         "https://raw.githubusercontent.com/erickkey/Scorpena/main/version.json")!
     private let downloadURL = AppInstaller.downloadURL
 
+    // All windows share the same installer files. Start cleanup once, and
+    // finish it before an installation can create new files in that folder.
+    private static let startupCleanup = Task.detached(priority: .utility) {
+        AppInstaller.cleanupLeftovers()
+    }
+
     func check() {
+        _ = Self.startupCleanup
         let currentVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0"
         Task {
             // raw.githubusercontent.com caches responses on its own CDN for a
@@ -2308,13 +2316,7 @@ final class UpdateChecker: ObservableObject {
                 self.updateAvailable = true
             }
         }
-        if installState == .idle, !Self.cleanedUp {
-            Self.cleanedUp = true
-            DispatchQueue.global(qos: .utility).async { AppInstaller.cleanupLeftovers() }
-        }
     }
-
-    private static var cleanedUp = false
 
     func openDownload() {
         NSWorkspace.shared.open(downloadURL)
@@ -2351,6 +2353,7 @@ final class UpdateChecker: ObservableObject {
         installState = .installing
         panel.show(.downloading(0))
         Task {
+            await Self.startupCleanup.value
             do {
                 try AppInstaller.ensureDiskSpace()
                 let dmg = try await AppInstaller.download(from: AppInstaller.downloadURL) { fraction in

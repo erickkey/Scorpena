@@ -318,6 +318,7 @@ enum Translations {
         "Сейчас программа перезапустится.": "The app is about to restart.",
         "Готово! Теперь у тебя версия %@ ✅": "Done! You now have version %@ ✅",
         "Повышена стабильность работы и исправлены ошибки.": "Improved stability and fixed bugs.",
+        "Исправлен критический баг с обновлением.": "Fixed a critical bug when updating the app.",
         "Отлично": "Great",
         "Обновиться не получилось": "The update didn't work out",
         "Ничего не сломалось: осталась прежняя версия.": "Nothing broke: the previous version is still in place.",
