@@ -20,8 +20,26 @@ struct HistoryItem: Codable, Identifiable, Equatable {
     var duration: Double? = nil
     /// Size of the finished file in bytes.
     var fileSize: Int64? = nil
+    /// Position in the original video. A clip's duration alone cannot tell us this.
+    var clipStart: Double? = nil
 
     var isPlaylist: Bool { playlistCount != nil }
+
+    var trimPosition: Double { savedStart ?? 0 }
+    var isVideoClip: Bool { !audioOnly && !isPlaylist && savedStart != nil }
+    var hasFrame: Bool { thumbnailFile?.hasSuffix("-frame.jpg") == true }
+
+    private var savedStart: Double? {
+        if let clipStart { return clipStart }
+        // Earlier versions stored the range only in the fourth field of settingsKey.
+        guard let fields = settingsKey?.components(separatedBy: "|"), fields.count == 4 else { return nil }
+        let marks = fields[3].components(separatedBy: "-")
+        guard marks.count == 2,
+              let start = ClipSection.parse(marks[0].replacingOccurrences(of: ".", with: ":")),
+              let end = ClipSection.parse(marks[1].replacingOccurrences(of: ".", with: ":")),
+              end > start else { return nil }
+        return start
+    }
 
     func matchesSearch(_ query: String) -> Bool {
         let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]
@@ -42,21 +60,30 @@ final class DownloadHistory: ObservableObject {
 
     private let dir: URL
     private var storeURL: URL { dir.appendingPathComponent("history.json") }
+    private let covers = NSCache<NSString, NSImage>()
 
     private init() {
         dir = AppSupport.folder.appendingPathComponent("History", isDirectory: true)
+        covers.countLimit = 48
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         load()
         prune()
     }
 
-    func thumbnailURL(for item: HistoryItem) -> URL? {
-        item.thumbnailFile.map { dir.appendingPathComponent($0) }
+    /// Multiple clips can refer to the same JPEG. Keep a single image for their visible rows.
+    func cover(for item: HistoryItem) -> NSImage? {
+        guard !item.isPlaylist, let name = item.thumbnailFile else { return nil }
+        if let image = covers.object(forKey: name as NSString) { return image }
+        let url = dir.appendingPathComponent(name)
+        guard let image = NSImage(contentsOf: url) else { return nil }
+        covers.setObject(image, forKey: name as NSString)
+        return image
     }
 
     /// Call on the main thread right after a download finishes successfully.
     func record(url: String, audioOnly: Bool, ytDlp: String?, cookieArgs: [String],
-                filePath: String? = nil, settingsKey: String? = nil, clipLength: Double? = nil, fileSize: Int64? = nil) {
+                filePath: String? = nil, settingsKey: String? = nil, section: ClipSection? = nil, fileSize: Int64? = nil,
+                ffmpeg: String? = nil) {
         // Same link: the new entry replaces the old one, unless the old one is a different file
         // (another clip, another format) — that one stays.
         let linkKey = DownloadLink.key(url)
@@ -67,16 +94,18 @@ final class DownloadHistory: ObservableObject {
         items.removeAll(where: isSame)
         var item = HistoryItem(url: url,
                                title: previous?.title,
-                               thumbnailFile: previous?.thumbnailFile,
+                               thumbnailFile: previous?.hasFrame == true ? nil : previous?.thumbnailFile,
                                audioOnly: audioOnly,
                                date: Date())
         item.filePath = filePath
         item.settingsKey = settingsKey
         item.fileSize = fileSize
-        item.duration = clipLength ?? (previous?.settingsKey == nil || previous?.settingsKey == settingsKey ? previous?.duration : nil)
+        item.clipStart = section?.start
+        item.duration = section?.length ?? (previous?.settingsKey == nil || previous?.settingsKey == settingsKey ? previous?.duration : nil)
         items.insert(item, at: 0)
         prune()
 
+        prepareFrame(for: item, ffmpeg: ffmpeg)
         if item.title == nil || item.thumbnailFile == nil || item.duration == nil, let ytDlp {
             fetchMetadata(for: item.id, url: url, ytDlp: ytDlp, cookieArgs: cookieArgs)
         }
@@ -181,6 +210,7 @@ final class DownloadHistory: ObservableObject {
         let used = Set(items.compactMap(\.thumbnailFile))
         let files = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
         for name in files where name.hasSuffix(".jpg") && !used.contains(name) {
+            covers.removeObject(forKey: name as NSString)
             try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
         }
     }
@@ -314,14 +344,60 @@ final class DownloadHistory: ObservableObject {
     }
     private var backfilling = false
 
-    private func storeThumbnail(_ data: Data, for id: UUID) {
-        guard let index = items.firstIndex(where: { $0.id == id }),
-              let jpeg = Self.smallJPEG(from: data)
-        else { return }
-        let name = "\(id.uuidString).jpg"
+    // Each clip gets an independent, persistent image. Old entries are filled as
+    // they come into view. Never seek in or fetch the full source for a cover.
+    private let frameQueue = DispatchQueue(label: "Scorpena.clip-covers", qos: .utility)
+    private var readingFrames = Set<UUID>()
+
+    func prepareFrame(for item: HistoryItem, ffmpeg: String? = nil) {
+        guard item.isVideoClip, !item.hasFrame, let path = item.filePath,
+              let tool = ffmpeg ?? ToolLocator.find("ffmpeg", userOverride: UserDefaults.standard.string(forKey: "ffmpegPath")),
+              readingFrames.insert(item.id).inserted else { return }
+        frameQueue.async { [weak self] in
+            let data = Self.firstFrame(file: URL(fileURLWithPath: path), ffmpeg: tool)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.readingFrames.remove(item.id)
+                if let data { self.storeThumbnail(data, for: item.id, frame: true) }
+            }
+        }
+    }
+
+    static func firstFrame(file: URL, ffmpeg: String) -> Data? {
+        guard file.isFileURL, ["mp4", "mov", "mkv", "webm"].contains(file.pathExtension.lowercased()),
+              (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { return nil }
+        let process = Process(), pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: ffmpeg)
+        process.arguments = ["-nostdin", "-loglevel", "error", "-protocol_whitelist", "file",
+                             "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm",
+                             "-threads", "2", "-i", file.path, "-map", "0:V:0", "-an",
+                             "-frames:v", "1", "-vf", "scale=320:320:force_original_aspect_ratio=decrease",
+                             "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "3", "pipe:1"]
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return nil }
+        let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 10, execute: timeout)
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        timeout.cancel()
+        return process.terminationStatus == 0 && !data.isEmpty ? data : nil
+    }
+
+    private func storeThumbnail(_ data: Data, for id: UUID, frame: Bool = false) {
+        guard let index = items.firstIndex(where: { $0.id == id }), !items[index].hasFrame,
+              let jpeg = frame ? data : Self.smallJPEG(from: data) else { return }
+        let old = items[index].thumbnailFile
+        let name = id.uuidString + (frame ? "-frame.jpg" : ".jpg")
         guard (try? jpeg.write(to: dir.appendingPathComponent(name), options: .atomic)) != nil else { return }
+        covers.removeObject(forKey: name as NSString)
         items[index].thumbnailFile = name
         save()
+        if let old, old != name, old.hasSuffix(".jpg"), !old.contains("/"),
+           !items.contains(where: { $0.thumbnailFile == old }) {
+            covers.removeObject(forKey: old as NSString)
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(old))
+        }
     }
 
     private static func smallJPEG(from data: Data, maxWidth: CGFloat = 320) -> Data? {
@@ -355,9 +431,7 @@ struct HistoryView: View {
 
     @State private var confirmingClear = false
     @State private var dayToClear: Date?
-    @State private var hoveredItem: UUID?
     @State private var hoveredDay: Date?
-    @State private var missingItem: UUID?
     @State private var collapsedDays: Set<Date> = []
     @State private var search = ""
 
@@ -420,7 +494,9 @@ struct HistoryView: View {
                                 Text(dayTitle(group.day)).font(.subheadline.weight(.semibold)).padding(.top, 10)
                             }
                             if !query.isEmpty || !collapsedDays.contains(group.day) {
-                                ForEach(group.items) { item in row(item) }
+                                ForEach(group.items) { item in
+                                    HistoryRow(item: item, onPick: onPick)
+                                }
                             }
                         }
                     }
@@ -430,12 +506,12 @@ struct HistoryView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(maxHeight: .infinity, alignment: .top)
-            HStack {
+            HStack(spacing: 8) {
                 Button(tr("Очистить историю")) { confirmingClear = true }
                     .buttonStyle(.plain)
                     .foregroundStyle(history.items.isEmpty ? Color.secondary : Color.red)
                     .disabled(history.items.isEmpty)
-                Spacer()
+                Spacer(minLength: 8)
                 Button(tr("Закрыть")) { onClose() }
                     .buttonStyle(PrimaryPillStyle())
                     .keyboardShortcut(.defaultAction)
@@ -464,7 +540,7 @@ struct HistoryView: View {
 
     private func dayHeader(_ day: Date, count: Int, allDays: [Date], isFirst: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
+            HStack(spacing: 8) {
             Button {
                 if collapsedDays.contains(day) { collapsedDays.remove(day) } else { collapsedDays.insert(day) }
             } label: {
@@ -475,7 +551,7 @@ struct HistoryView: View {
                         .frame(width: 10)
                     Text(dayTitle(day)).font(.subheadline.weight(.semibold))
                     Text("\(count)").font(.caption).foregroundStyle(.secondary)
-                    Spacer()
+                    Spacer(minLength: 8)
                 }
                 .contentShape(Rectangle())
             }
@@ -519,11 +595,21 @@ struct HistoryView: View {
             }
         }
     }
+}
 
-    private func row(_ item: HistoryItem) -> some View {
+/// A pointer transition only updates this row's controls.
+private struct HistoryRow: View {
+    let item: HistoryItem
+    let onPick: (String) -> Void
+    private let history = DownloadHistory.shared
+    @ObservedObject private var languageSettings = LanguageSettings.shared
+    @State private var hovering = false
+    @State private var missing = false
+
+    var body: some View {
         Button { onPick(item.url) } label: {
             HStack(spacing: 12) {
-                thumbnail(item)
+                thumbnail
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Image(systemName: item.isPlaylist ? "list.bullet.rectangle" : (item.audioOnly ? "music.note" : "film"))
@@ -559,42 +645,42 @@ struct HistoryView: View {
         }
         .buttonStyle(.plain)
         .overlay(alignment: .topTrailing) {
-            if hoveredItem == item.id {
+            controls.animation(.easeOut(duration: 0.12), value: hovering)
+        }
+        .onAppear { history.prepareFrame(for: item) }
+        .onHover { hovering = $0 }
+    }
+
+    private var controls: some View {
+        ZStack(alignment: .topTrailing) {
+            if hovering {
                 HStack(spacing: 6) {
                     // Show the file (or the playlist's folder) in Finder, or say that it isn't there any more.
-                    if missingItem == item.id {
+                    if missing {
                         Text(FileReveal.missingText(folder: item.isPlaylist))
                             .font(.caption2.weight(.medium)).foregroundStyle(.red).lineLimit(1).fixedSize()
                     } else {
-                        Button {
+                        actionButton(FileReveal.buttonTitle(folder: item.isPlaylist)) {
                             if !FileReveal.show(history.fileURL(for: item)) {
-                                missingItem = item.id
-                                let id = item.id
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { if missingItem == id { missingItem = nil } }
+                                missing = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { missing = false }
                             }
                         } label: {
-                            Image(systemName: "folder")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 20, height: 20)
-                                .background(Circle().fill(Color.primary.opacity(0.1)))
-                                .contentShape(Circle())
+                            Image(systemName: "folder").font(.system(size: 10, weight: .semibold))
                         }
-                        .buttonStyle(.plain)
-                        .help(FileReveal.buttonTitle(folder: item.isPlaylist))
-                        .accessibilityLabel(FileReveal.buttonTitle(folder: item.isPlaylist))
                     }
-                    Button { history.remove(id: item.id) } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 20, height: 20)
-                            .background(Circle().fill(Color.primary.opacity(0.1)))
-                            .contentShape(Circle())
+                    if !item.isPlaylist && ContentView.isCheckable(item.url) {
+                        actionButton(tr("Вырезать фрагмент")) {
+                            TrimPanel.shared.show(from: item)
+                        } label: {
+                            ToolbarIcon(name: "scissors", dimension: 15)
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .help(tr("Удалить из истории"))
-                    .accessibilityLabel(tr("Удалить из истории"))
+                    actionButton(tr("Удалить из истории")) {
+                        history.remove(id: item.id)
+                    } label: {
+                        Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
+                    }
                 }
                 .padding(8)
                 .transition(.opacity)
@@ -608,25 +694,31 @@ struct HistoryView: View {
                     .allowsHitTesting(false)
             }
         }
-        .onHover { inside in
-            withAnimation(.easeOut(duration: 0.12)) {
-                if inside { hoveredItem = item.id } else if hoveredItem == item.id { hoveredItem = nil }
-            }
-        }
     }
 
-    @ViewBuilder
-    private func thumbnail(_ item: HistoryItem) -> some View {
+    private func actionButton<Label: View>(_ title: String, action: @escaping () -> Void,
+                                           @ViewBuilder label: () -> Label) -> some View {
+        Button(action: action) {
+            label()
+                .foregroundStyle(.secondary)
+                .frame(width: 20, height: 20)
+                .background(Circle().fill(Color.primary.opacity(0.1)))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(title)
+        .accessibilityLabel(title)
+    }
+
+    private static let placeholder = Bundle.main.url(forResource: "HistoryPlaceholder", withExtension: "png")
+        .flatMap { NSImage(contentsOf: $0) }
+
+    private var thumbnail: some View {
         Group {
-            if !item.isPlaylist, let url = history.thumbnailURL(for: item), let image = NSImage(contentsOf: url) {
+            if let image = history.cover(for: item) ?? Self.placeholder {
                 Image(nsImage: image).resizable().scaledToFill()
             } else {
-                if let url = Bundle.main.url(forResource: "HistoryPlaceholder", withExtension: "png"),
-                   let image = NSImage(contentsOf: url) {
-                    Image(nsImage: image).resizable().scaledToFill()
-                } else {
-                    Color.secondary.opacity(0.2)
-                }
+                Color.secondary.opacity(0.2)
             }
         }
         .frame(width: 96, height: 54)

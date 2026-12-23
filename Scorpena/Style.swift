@@ -384,6 +384,7 @@ struct SmoothBar: View {
 /// corners, outlines only — nothing filled — and the same visual size for all of them.
 struct ToolbarIcon: View {
     let name: String
+    var dimension: CGFloat = 20
 
     var body: some View {
         Canvas { context, size in
@@ -484,7 +485,7 @@ struct ToolbarIcon: View {
             }
             context.stroke(path, with: .foreground, style: style)
         }
-        .frame(width: 20, height: 20)
+        .frame(width: dimension, height: dimension)
         .foregroundStyle(Color.primary.opacity(0.62))
         .contentShape(Rectangle())
     }

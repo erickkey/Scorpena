@@ -124,12 +124,149 @@ check(clip.length == 9, "clip length")
 check(clip.fileTag == "0.03-0.12", "clip file tag \(clip.fileTag)")
 check(ClipSection.mark(3599.999) == "1:00:00" && ClipSection.mark(3601.1) == "1:00:01.10", "fractional times across an hour")
 check(ClipSection(start: 3.41, end: 4.62).ytDlpValue == "*3.41-4.62", "fractional marks go to yt-dlp unchanged")
+check(ClipSection(start: 3.414, end: 4.616).audioFadeFilter == "afade=t=in:d=5ms,afade=t=out:st=1205ms:d=5ms",
+      "fades use the rounded start and end, not the unrounded length")
+check(ClipSection(start: 12, end: 12.01).audioFadeFilter == "afade=t=in:d=5ms,afade=t=out:st=5ms:d=5ms",
+      "the shortest representable clip fits both fades without overlap")
+check(ClipSection(start: 12, end: 12.001).audioFadeFilter == nil, "no negative fade start on an empty range")
 
 // --- queue: parts of one video are different downloads
 func item(_ section: ClipSection?) -> QueuedDownload {
     QueuedDownload(url: "https://www.youtube.com/watch?v=aaa", destination: URL(fileURLWithPath: "/tmp"), maxHeight: nil,
                    audioOnly: false, stripAudio: false, videoFormat: .mp4, audioFormat: .mp3, section: section)
 }
+// Zoom is centred under the cursor. The model still owns full-source timestamps.
+do {
+    var view = TimelineViewport()
+    view.zoom(by: 1440, around: 0.25, duration: 7200)
+    let visible = view.range(7200)
+    check(abs(visible.lowerBound - 1798.75) < 0.00001 && abs(visible.upperBound - 1803.75) < 0.00001,
+          "zoom two hours to five seconds without moving the time under the pointer")
+    let ruler = TimelineRuler(visible: visible, width: 612)
+    check(ruler.side(of: 1798) == .left && ruler.side(of: 1804) == .right,
+          "left and right indicators point to the offscreen playhead")
+    check(ruler.side(of: visible.lowerBound) == nil && ruler.side(of: visible.upperBound) == nil,
+          "no arrow when the playhead is at a visible endpoint")
+    check(abs(ruler.time(ruler.x(1800.42)) - 1800.42) < 0.00001 &&
+          ruler.time(0) == visible.lowerBound && ruler.time(612) == visible.upperBound,
+          "hover time uses the track's inset and clamps both margins")
+    let x = ruler.x(1800.42)
+    func drag(_ x: CGFloat, _ y: CGFloat, by delta: CGFloat) -> TimelineRuler.DragTarget? {
+        ruler.dragTarget(from: CGPoint(x: x, y: y), delta: delta, start: 1799, end: 1803)
+    }
+    check([0, 9, 24, 26, 39, 51].allSatisfy { drag(x, $0, by: 1) == nil } &&
+          abs(ruler.clickTime(at: x, start: 1799) - 1800.42) < 0.00001,
+          "clicks on numbers, graduations and the track seek to the same position")
+    check([0, 9, 24, 26, 39, 51].allSatisfy {
+        drag(x, $0, by: 12) == .playhead && drag(x, $0, by: -12) == .playhead
+    }, "dragging in either direction scrubs the playhead across the full zoomed ruler")
+    check(drag(ruler.x(1799), 39, by: 8) == .start(1799) && drag(ruler.x(1803), 39, by: -8) == .end(1803) &&
+          drag(ruler.x(1799), 9, by: 8) == .playhead && drag(ruler.x(1803), 9, by: -8) == .playhead &&
+          ruler.clickTime(at: ruler.x(1799) + 2, start: 1799) == 1799,
+          "dragging above a handle scrubs while dragging the handle still trims")
+    let full = TimelineRuler(visible: 0...7200, width: 612)
+    check(full.clickTime(at: 456, start: 0) == 5400 &&
+          full.dragTarget(from: CGPoint(x: 456, y: 9), delta: 9, start: 0, end: 7200) == .playhead,
+          "the full-length ruler also accepts clicks and scrubbing")
+    var centered = view
+    centered.center(on: 3600.42, duration: 7200)
+    check(centered.span == view.span && abs(centered.range(7200).lowerBound - 3597.92) < 0.00001,
+          "return to playhead retains zoom and centers the correct hundredth")
+    centered.center(on: 7200, duration: 7200)
+    check(centered.range(7200).upperBound == 7200, "return at the end of the video")
+    centered.center(on: 0, duration: 7200)
+    check(centered.range(7200).lowerBound == 0, "return at the start of the video")
+    let playing = view.playbackFrame(at: 1800, from: 1800, duration: 7200, elapsed: 0)
+    let halfway = view.playbackFrame(at: 1800, from: 1800, duration: 7200, elapsed: 0.1)
+    let settled = view.playbackFrame(at: 1800, from: 1800, duration: 7200, elapsed: 0.2)
+    check(playing == view && halfway.offset < playing.offset && halfway.offset > settled.offset,
+          "playback smoothly brings an off-center playhead to the middle")
+    let moving = settled.playbackFrame(at: 1800.08, from: 1800, duration: 7200, elapsed: 0.08)
+    check(abs(moving.range(7200).lowerBound - 1797.58) < 0.00001,
+          "an already centered playhead stays fixed from the first moving frame")
+    let distant = view.playbackFrame(at: 3600, from: 3600, duration: 7200, elapsed: 0)
+    check(abs(distant.range(7200).lowerBound - 3597.5) < 0.00001,
+          "starting a distant clip skips the intervening footage")
+    check((0...600).allSatisfy { frame in
+        let time = 1800 + Double(frame) / 60
+        let shown = view.playbackFrame(at: time, from: 1800, duration: 7200, elapsed: 1 + Double(frame) / 60)
+        let line = TimelineRuler(visible: shown.range(7200), width: 612)
+        return shown.span == view.span && abs(line.x(time) - 306) < 0.00001
+    }, "the zoomed scale scrolls continuously beneath the center through two visible spans")
+    check(view.playbackFrame(at: 0.25, from: 1800, duration: 7200, elapsed: 1).range(7200).lowerBound == 0 &&
+          view.playbackFrame(at: 7199.75, from: 1800, duration: 7200, elapsed: 1).range(7200).upperBound == 7200,
+          "the scale stops at the source edges without empty space")
+    check(TimelineViewport().playbackFrame(at: 1200, from: 1800, duration: 7200, elapsed: 1) == TimelineViewport(),
+          "unzoomed playback keeps the entire source visible")
+    view.pan(by: 1)
+    check(abs(view.range(7200).lowerBound - 1803.75) < 0.00001, "horizontal scroll covers exactly one visible span")
+    view.pan(by: 2000)
+    check(view.range(7200).upperBound == 7200, "panning stops at the end of the source")
+    view.reveal(0, duration: 7200)
+    check(view.range(7200).lowerBound == 0, "return to clip start follows the playhead")
+    view.zoom(by: 10000, around: 0, duration: 7200)
+    check(abs(view.range(7200).upperBound - 1) < 0.00001, "one second is the smallest span")
+    view.zoom(by: 0.00001, around: 0.77, duration: 7200)
+    check(view == TimelineViewport(), "zoom out restores the full timeline")
+    view.zoom(by: 3, around: 0.5, duration: 0.9)
+    check(!view.zoomed, "a subsecond preview stays fully visible")
+}
+
+do {
+    let steps = [7200.0, 300, 10, 1].map { TimelineRuler(visible: 0...$0, width: 612).step }
+    check(steps == [60000, 3000, 100, 10], "ruler adapts from ten minutes to tenths of a second")
+    let ruler = TimelineRuler(visible: 1.03...2.03, width: 612)
+    let labels = ruler.ticks.compactMap(\.label)
+    check(labels.count == 10 && labels.first?.hasSuffix("01.1") == true && labels.last?.hasSuffix("02.0") == true,
+          "panning keeps graduations aligned to absolute time")
+    check(TimelineRuler.stamp(5075.42, hours: true) == "01:24:35.42" &&
+          TimelineRuler.stamp(59.999, hours: false) == "01:00.00", "playhead and pointer show rounded hundredths")
+    let separated = stride(from: CGFloat(0), through: 612, by: 6).allSatisfy { x in
+        let live = ruler.labelFrame(at: x, width: 105)
+        return [x - 3, x + 3].allSatisfy { point in
+            let hint = ruler.labelFrame(at: point, width: 89, avoiding: live)
+            return hint.minX >= 0 && hint.maxX <= ruler.width && !live.intersects(hint)
+        }
+    }
+    check(separated, "time labels stay separate and inside the ruler, even at the edges")
+}
+
+do {
+    let gb: Int64 = 1_000_000_000
+    var movie = item(nil)
+    movie.destination = AppSupport.folder.appendingPathComponent("Movies")
+    movie.expectedBytes = 12 * gb
+    typealias Space = DownloadSpace
+    let small = Space.Volume(id: 1, available: 5 * gb)
+    let large = Space.Volume(id: 2, available: 15 * gb)
+    check(Space.plan(for: movie, active: [], volume: { _ in small }) == .missing(7 * gb),
+          "reports only the missing 7 GB of 12 GB")
+    check(Space.message(7 * gb) == "Освободи ещё 7 ГБ или выбери другой диск.", "the missing amount is readable")
+    check(Space.plan(for: movie, active: [], volume: { _ in large }) == .standard,
+          "the same-volume move only needs one copy")
+    check(Space.plan(for: movie, active: [], volume: { $0 == movie.destination ? large : small }) == .stageOnDestination,
+          "a different disk works even when the Mac lacks space for temporary files")
+    let active = Space.Reservation(destination: movie.destination, bytes: 6 * gb, received: 2 * gb, workingOnDestination: false)
+    check(Space.plan(for: movie, active: [active], volume: { _ in large }) == .missing(gb),
+          "other downloads reserve only bytes that haven't arrived yet")
+    check(Space.plan(for: movie, active: [], volume: { _ in nil }) == .standard, "unavailable readings are not a full disk")
+    check(Space.Volume.read(movie.destination)?.id == Space.Volume.read(AppSupport.folder)?.id &&
+          Space.Volume.read(movie.destination) != nil, "real free space for a not-yet-created subfolder")
+    check(Space.Volume.read(URL(fileURLWithPath: "/Volumes/missing-\(UUID())/folder")) == nil,
+          "an unplugged drive is not counted as internal space")
+    let partial = DownloadManager.workDirectory(destination: movie.destination, workspaceID: nil)
+    check(partial == DownloadManager.partialDir, "normal jobs use existing partial storage")
+    movie.expectedBytes = nil
+    check(Space.plan(for: movie, active: [], volume: { _ in small }) == .standard, "unknown size does not block downloads")
+    var old = HistoryItem(url: "https://example.invalid/clip", audioOnly: false, date: Date(), settingsKey: "vmp4|720||0.00-0.09")
+    check(old.isVideoClip, "an older clip starting at zero gets a first-frame cover")
+    old.audioOnly = true
+    check(!old.isVideoClip, "audio clips never request a video frame")
+    old.audioOnly = false
+    old.settingsKey = "vmp4|720||"
+    check(!old.isVideoClip, "regular video keeps site cover")
+}
+
 let queue = DownloadQueue.shared
 let firstShort = item(ClipSection(start: 1.10, end: 1.40))
 let secondShort = item(ClipSection(start: 1.15, end: 1.45))
@@ -142,6 +279,29 @@ for link in caseLinks {
     }
 }
 check(DownloadHistory.shared.items.filter { caseLinks.contains($0.url) }.count == 4, "history keeps two clips of each case-sensitive video")
+check(Set(DownloadHistory.shared.items.filter { caseLinks.contains($0.url) }.map(\.trimPosition)) == [1.10, 1.15],
+      "old history keys recover distinct start positions for clips of the same video")
+var olderClip = HistoryItem(url: caseLinks[0], audioOnly: false, date: Date(), settingsKey: "vmp4|720||1.02.03-1.05.00")
+check(olderClip.trimPosition == 3723, "whole-second history from before fractional marks")
+olderClip.settingsKey = "vmp4|exact-1080|mute|1.02.03,41-1.02.04,62"
+check(olderClip.trimPosition == 3723.41, "legacy fractional marks work across hours")
+olderClip.settingsKey = "vmp4|720||2.00-1.59"
+check(olderClip.trimPosition == 0 && historySearch.trimPosition == 0, "missing or invalid history marks start at zero")
+DownloadHistory.shared.record(url: caseLinks[0], audioOnly: false, ytDlp: nil, cookieArgs: [],
+                              settingsKey: firstShort.settingsKey, section: firstShort.section)
+let storedClip = DownloadHistory.shared.items.first
+check(storedClip?.clipStart == 1.10 && storedClip?.duration == firstShort.section?.length,
+      "new history stores both the source position and the exported duration")
+let coverURL = AppSupport.folder.appendingPathComponent("History/fixture.jpg")
+try FileManager.default.copyItem(at: URL(fileURLWithPath: "Scorpena/HistoryPlaceholder.png"), to: coverURL)
+var covered = historySearch
+covered.thumbnailFile = coverURL.lastPathComponent
+let firstCover = DownloadHistory.shared.cover(for: covered)
+covered.id = UUID()
+check(firstCover != nil && DownloadHistory.shared.cover(for: covered) === firstCover,
+      "different history rows using the same cover reuse its image")
+DownloadHistory.shared.prune()
+check(DownloadHistory.shared.cover(for: covered) == nil, "pruning an unused JPEG also evicts its image")
 queue.submit(item(ClipSection(start: 1, end: 5)))
 check(queue.isActive(url: item(nil).url, audioOnly: false, section: ClipSection(start: 1, end: 5)), "same clip is active")
 check(!queue.isActive(url: item(nil).url, audioOnly: false, section: ClipSection(start: 6, end: 9)), "another clip is NOT active")

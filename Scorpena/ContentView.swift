@@ -48,6 +48,7 @@ struct ContentView: View {
     @AppStorage("errorReportCounter") private var errorReportCounter = 0
     @State private var runStartTime: Date?
     @State private var batchStartTime: Date?
+    @State private var batchElapsed: TimeInterval = 0
 
     // 0 = «Максимальное»; otherwise a height in px.
     @AppStorage("qualityHeight") private var qualityHeight = 0
@@ -169,61 +170,26 @@ struct ContentView: View {
         }
         .modifier(MenuWindowOpeners(manager: manager, urlString: $urlString))
         .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    DownloadsPanel.shared.show(manager: manager, tab: .queue) { picked in urlString = picked }
-                } label: {
-                    ToolbarIcon(name: "queue")
-                        .overlay(alignment: .topTrailing) {
-                            let count = queue.pendingCount
-                            if count > 0 {
-                                Text("\(count)")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 4)
-                                    .background(Capsule().fill(Color.red))
-                                    .offset(x: 8, y: -6)
-                            }
-                        }
+            // One toolbar item keeps macOS from regrouping the five actions or spacing them separately.
+            ToolbarItem(placement: .primaryAction) {
+                HStack(spacing: 0) {
+                    toolbarButton("queue", title: tr("Очередь загрузок"), count: queue.pendingCount) {
+                        DownloadsPanel.shared.show(manager: manager, tab: .queue) { picked in urlString = picked }
+                    }
+                    toolbarButton("history", title: tr("История скачиваний")) {
+                        DownloadsPanel.shared.show(manager: manager, tab: .history) { picked in urlString = picked }
+                    }
+                    toolbarButton("scissors", title: tr("Вырезать фрагмент")) {
+                        TrimPanel.shared.show()
+                    }
+                    toolbarButton("settings", title: tr("Дополнительно")) {
+                        AdvancedSettingsPanel.shared.show(manager: manager)
+                    }
+                    toolbarButton(colorScheme == .dark ? "sun" : "moon", title: tr("Светлая / тёмная тема")) {
+                        appearance = (colorScheme == .dark) ? "light" : "dark"
+                    }
                 }
-                .help(tr("Очередь загрузок"))
-                .accessibilityLabel(tr("Очередь загрузок"))
-                .buttonStyle(.plain)   // the icons keep one colour: no system highlight on hover
-                // History is its own button: the same window, opened on its own tab.
-                Button {
-                    DownloadsPanel.shared.show(manager: manager, tab: .history) { picked in urlString = picked }
-                } label: {
-                    ToolbarIcon(name: "history")
-                }
-                .help(tr("История скачиваний"))
-                .accessibilityLabel(tr("История скачиваний"))
-                .buttonStyle(.plain)   // the icons keep one colour: no system highlight on hover
-                Button {
-                    TrimPanel.shared.show()
-                } label: {
-                    ToolbarIcon(name: "scissors")
-                }
-                .help(tr("Вырезать фрагмент"))
-                .accessibilityLabel(tr("Вырезать фрагмент"))
-                .buttonStyle(.plain)   // the icons keep one colour: no system highlight on hover
-                Button {
-                    AdvancedSettingsPanel.shared.show(manager: manager)
-                } label: {
-                    ToolbarIcon(name: "settings")
-                }
-                .help(tr("Дополнительно"))
-                .accessibilityLabel(tr("Дополнительно"))
-                .buttonStyle(.plain)   // the icons keep one colour: no system highlight on hover
-                // Sun or moon, whichever you would switch to. Until the first press the app simply
-                // follows the system's theme (the icon follows it too).
-                Button {
-                    appearance = (colorScheme == .dark) ? "light" : "dark"
-                } label: {
-                    ToolbarIcon(name: colorScheme == .dark ? "sun" : "moon")
-                }
-                .help(tr("Светлая / тёмная тема"))
-                .accessibilityLabel(tr("Светлая / тёмная тема"))
-                .buttonStyle(.plain)   // the icons keep one colour: no system highlight on hover
+                .fixedSize()
             }
         }
         .background(WindowAccessor { window in
@@ -246,7 +212,7 @@ struct ContentView: View {
             AdvancedSettingsPanel.shared.manager = manager
             AdvancedSettingsPanel.shared.updateChecker = updateChecker
             queue.attach(manager)
-            if queue.batchActive { batchStartTime = Date() }
+            if queue.batchActive && queue.hasRunningDownloads { batchStartTime = Date() }
             Cleanup.checkOnLaunch(queue: queue)
             manager.refreshTools()
             manager.autoUpdateToolsIfDue()
@@ -280,8 +246,13 @@ struct ContentView: View {
         }
         .onChange(of: queue.items.count) { _ in updateDockProgress() }
         .onChange(of: queue.running.count) { _ in updateDockProgress() }
+        .onChange(of: queue.batchActive && queue.hasRunningDownloads) { downloading in
+            let now = Date()
+            if queue.batchActive, let start = batchStartTime { batchElapsed += now.timeIntervalSince(start) }
+            batchStartTime = downloading ? now : nil
+        }
         .onChange(of: queue.batchActive) { active in
-            batchStartTime = active ? (batchStartTime ?? Date()) : nil
+            if !active { batchElapsed = 0 }
         }
     }
 
@@ -317,6 +288,31 @@ struct ContentView: View {
         .frame(maxWidth: 560)
     }
 
+    private func toolbarButton(_ icon: String, title: String, count: Int = 0,
+                               action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            ToolbarIcon(name: icon, dimension: 20)
+                .overlay(alignment: .topTrailing) {
+                    if count > 0 {
+                        Text("\(count)")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 4)
+                            .background(Capsule().fill(Color.red))
+                            .fixedSize()
+                            .offset(x: 8, y: -6)
+                            .allowsHitTesting(false)
+                    }
+                }
+                // Each hit target owns half of the 8 pt gap, including the outer edges.
+                .padding(.horizontal, 4)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(title)
+        .accessibilityLabel(title)
+    }
+
     private func mainContent(spacing: CGFloat) -> some View {
         VStack(spacing: 18) {
             if updateChecker.updateAvailable && !updateBarDismissed {
@@ -334,7 +330,7 @@ struct ContentView: View {
             progressSection
                 .frame(maxWidth: 560)
             if let pendingReport, errorReportStatus != .sending {
-                HStack {
+                HStack(spacing: 8) {
                     Text(tr("Не удалось отправить отчёт")).font(.caption)
                     Button(tr("Повторить")) { sendReport(pendingReport) }
                 }
@@ -452,7 +448,7 @@ struct ContentView: View {
     /// silently burning its one chance.
     private func showWhatsNewIfNeeded() {
         guard let version = Self.appVersionString, version != lastSeenChangelogVersion,
-              Self.changelog[version] != nil
+              Self.opensChangelogOnLaunch(version)
         else {
             offerUnfinishedDownload()
             return
@@ -527,17 +523,27 @@ struct ContentView: View {
     private static let appVersionString: String? =
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
 
-    /// Short releases use the existing success dialog. Only entries in
-    /// changelog below open a separate window automatically at launch.
+    /// Releases with a summary use the success dialog. If there are also
+    /// highlights, the summary is a separate closing line below them.
     static let updateSummaries: [String: String] = [
+        "3.3": "Повышена стабильность работы и исправлены ошибки.",
         "3.2.7": "Повышена стабильность работы и исправлены ошибки.",
         "3.2.8": "Исправлен критический баг с обновлением.",
     ]
 
+    static func opensChangelogOnLaunch(_ version: String) -> Bool {
+        changelog[version] != nil && updateSummaries[version] == nil
+    }
+
     /// The Help menu and the version in About still open the release notes.
     static func changelogItems(for version: String) -> [String] {
+        if let items = changelog[version] { return items }
         if let summary = updateSummaries[version] { return [summary] }
-        return changelog[version] ?? []
+        return []
+    }
+
+    static func changelogFooter(for version: String) -> String? {
+        changelog[version] == nil ? nil : updateSummaries[version]
     }
 
     /// A festive heading (and a line under it) shown above the list for versions that have one.
@@ -561,6 +567,11 @@ struct ContentView: View {
 
     /// Lines starting with «## » are section headings (Новое / Улучшения / Исправлено), the rest are bullets.
     static let changelog: [String: [String]] = [
+        "3.3": [
+            "Масштабирование шкалы времени для точной обрезки видео.",
+            "Изменение порядка загрузок перетаскиванием.",
+            "И ещё множество полезных улучшений.",
+        ],
         "3.2.6": [
             "**Крупные исправления** и небольшие улучшения.",
         ],
@@ -704,12 +715,12 @@ struct ContentView: View {
         ViewThatFits(in: .horizontal) {
             HStack(alignment: .bottom, spacing: 14) {
                 footerLinks
-                Spacer()
+                Spacer(minLength: 8)
                 footerSignature
             }
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 14) { footerLinks }
-                HStack { Spacer(); footerSignature }
+                footerSignature.frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
         .font(.caption)
@@ -893,13 +904,12 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 4) {
                 SmoothBar(value: queue.batchFraction())
                 HStack(alignment: .firstTextBaseline, spacing: 14) {
-                    // The running time comes first, the same «the app hasn't frozen» sign as with one download.
-                    Text(Self.elapsedText(context.date.timeIntervalSince(batchStartTime ?? context.date)) + " · "
-                         + trf("Загрузок идёт: %d · в очереди: %d · готово: %d",
-                               queue.busyCount, queue.items.count, queue.batchDone))
+                    let timer = batchStartTime.map { Self.elapsedText(batchElapsed + context.date.timeIntervalSince($0)) + " · " }
+                    Text((timer ?? "") + queue.batchStatus)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                     Spacer(minLength: 8)
                     Button(tr("Открыть очередь")) {
                         DownloadsPanel.shared.show(manager: manager, tab: .queue) { picked in urlString = picked }
@@ -907,6 +917,7 @@ struct ContentView: View {
                         .buttonStyle(.plain)
                         .font(.caption)
                         .foregroundColor(.accentColor)
+                        .fixedSize()
                 }
             }
         }
@@ -1031,9 +1042,7 @@ struct ContentView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            HStack {
-                Button(tr("Открыть настройки")) { DiskAccessSettings.open() }
-            }
+            Button(tr("Открыть настройки")) { DiskAccessSettings.open() }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1822,32 +1831,48 @@ final class WhatsNewPanel {
     }
 }
 
+/// Shared by the update confirmation and the manually opened release notes.
+struct ReleaseNotesBody: View {
+    @ObservedObject private var languageSettings = LanguageSettings.shared
+    let version: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            let items = ContentView.changelogItems(for: version)
+            ForEach(Array(items.enumerated()), id: \.offset) { index, item in
+                if item.hasPrefix("## ") {
+                    Text(tr(String(item.dropFirst(3))))
+                        .font(.callout.weight(.semibold))
+                        .padding(.top, index == 0 ? 0 : 4)
+                } else {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("•").foregroundStyle(.secondary)
+                        boldMarkdown(tr(item)).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if ContentView.changelogDividerAfter[version] == index + 1 {
+                    Divider()
+                }
+            }
+            if let footer = ContentView.changelogFooter(for: version) {
+                Text(tr(footer))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 4)
+            }
+        }
+    }
+}
+
 /// The list of changes in a card, and the highlighted call to action under it.
 private struct WhatsNewList: View {
-    @ObservedObject private var languageSettings = LanguageSettings.shared   // texts below are looked up on every redraw
+    @ObservedObject private var languageSettings = LanguageSettings.shared
     let version: String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 10) {
-                let items = ContentView.changelogItems(for: version)
-                ForEach(Array(items.enumerated()), id: \.offset) { index, item in
-                    if item.hasPrefix("## ") {
-                        Text(tr(String(item.dropFirst(3))))
-                            .font(.callout.weight(.semibold))
-                            .padding(.top, index == 0 ? 0 : 4)
-                    } else {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text("•").foregroundStyle(.secondary)
-                            boldMarkdown(tr(item)).font(.callout).fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    if ContentView.changelogDividerAfter[version] == index + 1 {
-                        Divider()
-                    }
-                }
-            }
-            .card()
+            ReleaseNotesBody(version: version).card()
 
             if let callout = ContentView.changelogCallouts[version] {
                 HStack(spacing: 12) {

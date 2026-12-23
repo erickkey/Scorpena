@@ -20,6 +20,11 @@ final class UpdatePanel: ObservableObject {
     }
 
     @Published private(set) var phase: Phase = .confirm("")
+    var highlightsVersion: String? {
+        guard case .finished(let version) = phase, ContentView.changelogFooter(for: version) != nil else { return nil }
+        return version
+    }
+
     var onConfirm: () -> Void = {}
     var onClosed: () -> Void = {}
 
@@ -40,7 +45,12 @@ final class UpdatePanel: ObservableObject {
         win.title = "Scorpena – video downloader"
         win.isReleasedWhenClosed = false
         win.isRestorable = false
-        win.setContentSize(NSSize(width: 440, height: 270))
+        var size = NSSize(width: 440, height: 270)
+        if highlightsVersion != nil {
+            hosting.view.layoutSubtreeIfNeeded()
+            size.height = max(size.height, ceil(hosting.view.fittingSize.height))
+        }
+        win.setContentSize(size)
         win.centerExactlyOnScreen()
         win.makeKeyAndOrderFront(nil)
         window = win
@@ -68,6 +78,7 @@ private struct UpdatePanelView: View {
     @ObservedObject private var languageSettings = LanguageSettings.shared
 
     var body: some View {
+        let sideInset: CGFloat = panel.highlightsVersion == nil ? 28 : 20
         VStack(spacing: 12) {
             Image(nsImage: NSApp.applicationIconImage)
                 .resizable()
@@ -75,7 +86,10 @@ private struct UpdatePanelView: View {
             Text(title)
                 .font(.title3.bold())
                 .multilineTextAlignment(.center)
-            if !detail.isEmpty {
+            if let version = panel.highlightsVersion {
+                ReleaseNotesBody(version: version)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if !detail.isEmpty {
                 Text(detail)
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -86,7 +100,7 @@ private struct UpdatePanelView: View {
             HStack(spacing: 10) { buttons }
                 .padding(.top, 8)
         }
-        .padding(EdgeInsets(top: 24, leading: 28, bottom: 22, trailing: 28))
+        .padding(EdgeInsets(top: 24, leading: sideInset, bottom: 22, trailing: sideInset))
         .frame(width: 440)
         .frame(maxHeight: .infinity)
     }

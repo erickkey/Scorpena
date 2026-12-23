@@ -7,6 +7,14 @@ if AppSupport.isReal { print("FAIL  run the tests with Scripts/test.sh (they nee
 LanguageSettings.shared.language = .ru
 var fails = 0
 func check(_ ok: Bool, _ what: String) { print(ok ? "ok   " : "FAIL ", what); if !ok { fails += 1 } }
+check(TrimWindowLayout.contentSize(available: CGSize(width: 1280, height: 900)) == CGSize(width: 660, height: 724),
+      "the clip editor keeps its original size when there is room")
+for height in [724.0, 696, 648, 580, 532.5] {
+    let size = TrimWindowLayout.contentSize(available: CGSize(width: 1280, height: height))
+    check(size.width == 660 && size.height == floor(height), "the editor fits below the title bar at \(height) pt")
+}
+check(TrimWindowLayout.contentSize(available: CGSize(width: 580, height: 480)) == CGSize(width: 580, height: 480),
+      "the window stays inside a display smaller than the scrollable editor")
 // A cache hit never invokes the downloader, even in a test executable without bundled tools.
 UserDefaults.standard.register(defaults: ["ytDlpPath": "/usr/bin/true"])
 let mainManager = DownloadManager()
@@ -23,6 +31,13 @@ check(model.manager.approxSizeByHeight.isEmpty && model.manager.approxAudioBytes
 check(!model.sectionIsValid, "no link: nothing can be cut")
 LinkField.clip.text = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 check(!model.sectionIsValid, "link but no times yet: not valid")
+model.startText = "1"; model.startTextEdited()
+model.startText = "1:07"; model.startTextEdited(); model.commitStartText()
+model.endText = "3:00"; model.endTextEdited(); model.commitEndText()
+model.undoMarks()
+check(model.start == 67 && model.end == 0, "typed fields can be undone separately before a preview loads")
+model.undoMarks()
+check(model.startText == "0:00" && model.endText == "0:00", "typing a time makes one undo step per field")
 model.startText = "1:07"; model.startTextEdited()
 model.endText = "3:00"; model.endTextEdited()
 check(model.sectionIsValid, "times typed at once, no preview: valid")
@@ -108,6 +123,9 @@ func waitForPreview(_ ready: () -> Bool) -> Bool {
 }
 let requests = root.appendingPathComponent("requests")
 let previewLink = "https://example.invalid/preview-handoff"
+var fromHistory = HistoryItem(url: previewLink, audioOnly: false, date: Date(),
+                              filePath: root.appendingPathComponent("gone.mp4").path,
+                              settingsKey: "vmp4|720||0.00,35-0.01,15")
 let editor = TrimModel()
 TrimModel.prefetch(previewLink, using: editor.manager)
 check(waitForPreview { FileManager.default.fileExists(atPath: requests.path) }, "preview starts before opening the clip")
@@ -121,7 +139,7 @@ check(!activeDirectories.isEmpty && TrimModel.protectedPreviewDirectories == act
       "closing the clip window keeps the copy alive and protected from cleanup")
 let secondEditor = TrimModel()
 TrimModel.prefetch(previewLink, using: secondEditor.manager)
-secondEditor.linkChanged()
+secondEditor.openFromHistory(fromHistory)
 check(TrimModel.protectedPreviewDirectories == activeDirectories, "reopening the same clip adopts its running copy")
 secondEditor.shutdown()
 TrimModel.cancelPrefetch()
@@ -129,11 +147,66 @@ try Data().write(to: root.appendingPathComponent("continue"))
 check(waitForPreview { PreviewCache.lookup(previewLink, markUsed: false) != nil },
       "the copy finishes even with the clip window closed and main field cleared")
 let reopened = TrimModel()
-reopened.linkChanged()
+LinkField.clip.text = ""
+reopened.openFromHistory(fromHistory)
+reopened.linkChanged()  // opening the window also calls this
 check(reopened.previewReady, "the finished preview opens immediately")
+check(reopened.link == previewLink && reopened.start == 0 && reopened.end == reopened.duration &&
+      reopened.duration > 1.15 && !reopened.isPlaying, "history opens the full original even after the export is deleted")
+func pausedAt(_ time: Double) -> Bool {
+    guard let player = reopened.player else { return false }
+    return abs(player.currentTime().seconds - time) < 0.02 && abs(reopened.current - time) < 0.02 && !reopened.isPlaying
+}
+check(waitForPreview { pausedAt(0.35) }, "the player and timeline seek to the previous clip's start")
+let cachedPlayer = reopened.player
+reopened.dragStart(0.12)
+reopened.dragEnd(0.60)
+fromHistory.clipStart = 0.81
+reopened.openFromHistory(fromHistory)
+check(reopened.player === cachedPlayer && reopened.start == 0 && reopened.end == reopened.duration &&
+      waitForPreview { pausedAt(0.81) }, "another clip uses the same player with a different position and no old marks")
+reopened.undoMarks()
+check(reopened.start == 0 && reopened.end == reopened.duration, "another history item clears undo even for the same URL")
+reopened.openFromHistory(HistoryItem(url: previewLink, audioOnly: false, date: Date()))
+check(waitForPreview { pausedAt(0) }, "a whole video opens at the beginning")
+reopened.openFromHistory(HistoryItem(url: mainLink, audioOnly: false, date: Date(), playlistCount: 2))
+check(reopened.link == previewLink && reopened.player === cachedPlayer, "a playlist cannot replace the current editor")
 check(try String(contentsOf: requests) == "start\n", "both openings used one media download")
 // Use the system player with the cached local fixture, without playing any sound.
 reopened.player?.isMuted = true
+let fullDuration = reopened.duration
+reopened.dragStart(0.10)
+reopened.dragStart(0.23)
+reopened.dragStart(0.354)
+reopened.finishMarkEdit()
+reopened.dragStart(0.40)
+reopened.finishMarkEdit()
+reopened.dragEnd(1.05)
+reopened.dragEnd(0.85)
+reopened.finishMarkEdit()
+reopened.seek(to: 1.10)
+reopened.markStartHere()
+check(reopened.end == fullDuration, "a new start past the end moves both marks")
+reopened.undoMarks()
+check(reopened.start == 0.40 && reopened.end == 0.85 && reopened.endText == "0:00.85",
+      "one undo restores both marks after setting the start")
+reopened.seek(to: 0.25)
+reopened.markEndHere()
+reopened.undoMarks()
+check(reopened.start == 0.40 && reopened.end == 0.85, "setting the end before the start is also one action")
+reopened.dragStart(0.12)
+reopened.dragStart(0.40)
+reopened.finishMarkEdit()
+reopened.seek(to: 0.51)
+reopened.undoMarks()
+check(reopened.start == 0.40 && reopened.end == fullDuration && reopened.current == 0.51,
+      "seeking and dragging back to the same point add no steps, one undo reverts the entire end drag")
+reopened.undoMarks()
+check(reopened.start == 0.354 && reopened.startText == "0:00.35", "successive drags on one handle preserve full precision")
+reopened.undoMarks()
+check(reopened.start == 0 && reopened.end == fullDuration, "one undo reverts all updates within the first drag")
+reopened.undoMarks()
+check(reopened.start == 0 && reopened.end == fullDuration, "an empty undo stack does nothing")
 reopened.dragStart(0.35)
 reopened.dragEnd(1.15)
 reopened.clickTimeline(at: 0.9)
@@ -166,6 +239,8 @@ reopened.downloadClip(audioOnly: false, qualityHeight: 0, stripAudio: false, des
 func submittedClips() -> [QueuedDownload] { DownloadQueue.shared.running.map(\.item) + DownloadQueue.shared.items }
 check(submittedClips().first?.section == ClipSection(start: 1.10, end: 1.40), "the queue receives a 300 ms clip")
 LinkField.clip.text = "https://example.invalid/Preview-handoff"
+reopened.undoMarks()
+check(reopened.start == 0 && reopened.end == 0, "undo cannot bring marks or a pending edit across links")
 check(!reopened.sectionIsValid && reopened.player == nil && reopened.title == nil && reopened.total == 0 &&
       reopened.start == 0 && reopened.end == 0, "a new video immediately invalidates player, metadata and marks")
 reopened.downloadClip(audioOnly: false, qualityHeight: 0, stripAudio: false, destination: root)
@@ -176,5 +251,7 @@ reopened.downloadClip(audioOnly: false, qualityHeight: 0, stripAudio: false, des
 check(submittedClips().contains { $0.section?.ytDlpValue == "*3.41-4.62" && $0.url == LinkField.clip.text },
       "manually entered marks belong to the new video")
 reopened.shutdown()
+reopened.undoMarks()
+check(reopened.start == 0 && reopened.end == 0, "closing the editor discards all undo steps")
 print(fails == 0 ? "ALL OK" : "FAILURES: \(fails)")
 exit(fails == 0 ? 0 : 1)

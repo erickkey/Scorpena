@@ -14,6 +14,17 @@ check(ContentView.changelogItems(for: "3.2.8") == [updateFixSummary], "3.2.8 sum
 var translatedUpdateFixSummaries = Set<String>()
 
 let summary = "Повышена стабильность работы и исправлены ошибки."
+let highlights = [
+    "Масштабирование шкалы времени для точной обрезки видео.",
+    "Изменение порядка загрузок перетаскиванием.",
+    "И ещё множество полезных улучшений.",
+]
+check(ContentView.changelogItems(for: "3.3") == highlights, "3.3 shows all three highlights in order")
+check(ContentView.changelogFooter(for: "3.3") == summary, "3.3 closes with the stability line outside the list")
+check(!ContentView.opensChangelogOnLaunch("3.3"), "3.3 has no second automatic window")
+check(ContentView.opensChangelogOnLaunch("3.2.6") && ContentView.changelogFooter(for: "3.2.8") == nil,
+      "older lists still open and short summaries do not repeat")
+var localizedHighlights = Set<[String]>()
 check(ContentView.updateSummaries["3.2.7"] == summary && ContentView.changelog["3.2.7"] == nil,
       "3.2.7 uses the update dialog without a second automatic window")
 check(ContentView.changelogItems(for: "3.2.7") == [summary], "manually opened release notes show the same summary")
@@ -22,6 +33,10 @@ check(ContentView.updateSummaries["3.2.6"] == nil && ContentView.changelogItems(
 var translatedSummaries = Set<String>()
 for language in AppLanguage.allCases {
     LanguageSettings.shared.language = language
+    let lines = ContentView.changelogItems(for: "3.3").map(tr)
+    check(lines.count == 3 && lines.allSatisfy { !$0.isEmpty }
+          && (language == .ru || lines.allSatisfy { !highlights.contains($0) })
+          && localizedHighlights.insert(lines).inserted, "\(language.rawValue): localized 3.3 highlights")
     let updateFix = tr(updateFixSummary)
     check(!updateFix.isEmpty && translatedUpdateFixSummaries.insert(updateFix).inserted,
           "\(language.rawValue): localized 3.2.8 summary")

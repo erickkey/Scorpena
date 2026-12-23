@@ -264,7 +264,7 @@ private struct CleanupView: View {
                     Toggle(isOn: Binding(get: { selection.contains(category) }, set: { checked in
                         if checked { selection.insert(category) } else { selection.remove(category) }
                     })) {
-                        HStack {
+                        HStack(spacing: 8) {
                             Text(category.title)
                             Spacer(minLength: 10)
                             Text(size(group.bytes)).monospacedDigit().foregroundStyle(.secondary)

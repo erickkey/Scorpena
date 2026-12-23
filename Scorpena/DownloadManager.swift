@@ -21,15 +21,23 @@ final class DownloadManager: ObservableObject {
         let name: String
         let conversionFailed: Bool
 
-        var url: URL? {
+        func url(in root: URL) -> URL? {
             guard directory.hasPrefix("ready-"), UUID(uuidString: String(directory.dropFirst(6))) != nil,
                   !name.isEmpty, name != ".", name != "..", !name.contains("/") else { return nil }
-            return DownloadManager.partialDir.appendingPathComponent(directory, isDirectory: true).appendingPathComponent(name)
+            return root.appendingPathComponent(directory, isDirectory: true).appendingPathComponent(name)
         }
     }
 
     private(set) var preparedFile: PreparedFile?
     private var completionStatus = ""
+    private var workspaceID: UUID?
+    private var workRoot = DownloadManager.partialDir
+    private(set) var receivedBytes: Int64 = 0
+
+    static func workDirectory(destination: URL, workspaceID: UUID?) -> URL {
+        guard let workspaceID else { return partialDir }
+        return destination.appendingPathComponent(".Scorpena-" + workspaceID.uuidString, isDirectory: true)
+    }
 
     private enum Job {
         case download
@@ -56,6 +64,9 @@ final class DownloadManager: ObservableObject {
             switch phase {
             case .finished, .failed, .cancelled:
                 if tracksUnfinished { UnfinishedDownload.clear() }
+                removeEmptyStaging()
+            case .paused:
+                // A resumed job reuses temp/*.part but creates a new ready directory.
                 removeEmptyStaging()
             default: break
             }
@@ -333,9 +344,12 @@ final class DownloadManager: ObservableObject {
 
     /// Brings back a download that was paused when the app closed: it shows as
     /// paused and nothing runs until «Продолжить».
-    func restorePaused(_ saved: UnfinishedDownload) {
+    func restorePaused(_ saved: UnfinishedDownload, workspaceID: UUID? = nil) {
         guard !isRunning, !isPaused else { return }
         lastRequest = saved
+        self.workspaceID = workspaceID
+        workRoot = Self.workDirectory(destination: URL(fileURLWithPath: saved.destination), workspaceID: workspaceID)
+        receivedBytes = 0
         progress = 0
         statusLine = tr("Пауза: нажми «Продолжить»")
         phase = .paused
@@ -356,7 +370,8 @@ final class DownloadManager: ObservableObject {
               stripAudio: saved.stripAudio,
               videoFormat: VideoFormat(rawValue: saved.videoFormat) ?? .mp4,
               audioFormat: AudioFormat(rawValue: saved.audioFormat) ?? .mp3,
-              section: saved.section, exactHeight: saved.exactHeight == true, playlistLimit: saved.playlistLimit == true)
+              section: saved.section, exactHeight: saved.exactHeight == true, playlistLimit: saved.playlistLimit == true,
+              workspaceID: workspaceID)
     }
 
     // MARK: Quality probe
@@ -711,9 +726,13 @@ final class DownloadManager: ObservableObject {
                expectedBytes: Int64? = nil,
                section: ClipSection? = nil,
                exactHeight: Bool = false,
-               playlistLimit: Bool = false) {
+               playlistLimit: Bool = false,
+               workspaceID: UUID? = nil) {
 
         guard !isRunning, !needsFolder else { return }
+        if !isPaused { receivedBytes = 0 }
+        self.workspaceID = workspaceID
+        workRoot = Self.workDirectory(destination: destination, workspaceID: workspaceID)
         preparedFile = nil
         issue = nil
         lastDownloadedFile = nil
@@ -756,8 +775,19 @@ final class DownloadManager: ObservableObject {
         if tracksUnfinished { request.save() }
         downloadStartTime = Date()
         lastDestination = destination
-        let staging = Self.partialDir.appendingPathComponent("ready-\(UUID().uuidString)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        let staging = workRoot.appendingPathComponent("ready-\(UUID().uuidString)", isDirectory: true)
+        do {
+            if workspaceID != nil {
+                // Never recreate an unplugged volume or follow a replaced work folder.
+                guard FileManager.default.fileExists(atPath: destination.path),
+                      (try? workRoot.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true
+                else { throw CocoaError(.fileWriteNoPermission) }
+            }
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        } catch {
+            phase = .failed(tr("Не получилось записать временный файл."))
+            return
+        }
         stagingDir = staging
         lastDownloadedFile = nil
         fragmentedDownload = false
@@ -821,7 +851,7 @@ final class DownloadManager: ObservableObject {
 
         // Finished file → hidden staging folder; intermediate files → shared hidden
         // "temp" folder (so a paused or interrupted download carries on from there).
-        let tempDir = Self.partialDir.appendingPathComponent("temp", isDirectory: true)
+        let tempDir = workRoot.appendingPathComponent("temp", isDirectory: true)
         try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         func outputArgs(_ template: String) -> [String] {
             ["-P", "home:" + (stagingDir ?? destination).path, "-P", "temp:" + tempDir.path, "-o", template]
@@ -851,6 +881,10 @@ final class DownloadManager: ObservableObject {
         var clipTag = ""
         if let section = pendingSection, section.length > 0 {
             arguments += ["--download-sections", section.ytDlpValue, "--force-keyframes-at-cuts"]
+            // Fade once during the cut, before any remux or audio extraction.
+            if pendingAudioOnly || !pendingStripAudio, let filter = section.audioFadeFilter {
+                arguments += ["--downloader-args", "ffmpeg_o:-af \(filter)"]
+            }
             clipTag = " (" + tr("фрагмент") + " " + section.fileTag + ")"
         }
         if pendingAudioOnly {
@@ -1179,6 +1213,7 @@ final class DownloadManager: ObservableObject {
                 ? streamSizes[streamIndex] * min(max(streamPercent / 100, 0), 1) : 0
             // Mark the estimate from the picker until the streams report their actual sizes.
             // The amount moves in steps (5 МБ for a big file, finer for a small one) — numbers flickering by are tiring to look at.
+            receivedBytes = max(receivedBytes, Int64(exactly: (finishedStreams + current).rounded(.down)) ?? 0)
             let confirmedTotal = knownTotalBytes
             let estimate = expectedBytes.flatMap { $0 > finishedStreams + current ? $0 : nil }
             let total = confirmedTotal ?? estimate
@@ -1663,13 +1698,15 @@ final class DownloadManager: ObservableObject {
         altYouTubeClient = false
         needsFullDiskAccess = false
         preparedFile = prepared
-        stagingDir = prepared.url?.deletingLastPathComponent()
+        workspaceID = item.workspaceID
+        workRoot = Self.workDirectory(destination: item.destination, workspaceID: item.workspaceID)
+        stagingDir = prepared.url(in: workRoot)?.deletingLastPathComponent()
         completionStatus = tr("Готово ✅")
         waitForFolderOrReportMissing()
     }
 
     private func waitForFolderOrReportMissing() {
-        if let url = preparedFile?.url, FileManager.default.fileExists(atPath: url.path) {
+        if let url = preparedFile?.url(in: workRoot), FileManager.default.fileExists(atPath: url.path) {
             progress = 1
             statusLine = ""
             phase = .awaitingFolder
@@ -1681,7 +1718,7 @@ final class DownloadManager: ObservableObject {
     }
 
     func savePreparedFile(to folder: URL) {
-        guard let prepared = preparedFile, let source = prepared.url else {
+        guard let prepared = preparedFile, let source = prepared.url(in: workRoot) else {
             waitForFolderOrReportMissing()
             return
         }
@@ -1713,7 +1750,7 @@ final class DownloadManager: ObservableObject {
             DownloadHistory.shared.record(url: pendingURL, audioOnly: pendingAudioOnly,
                                           ytDlp: ytDlpPath, cookieArgs: currentCookieSource.ytDlpArgs,
                                           filePath: file.path, settingsKey: key,
-                                          clipLength: pendingSection?.length, fileSize: size)
+                                          section: pendingSection, fileSize: size, ffmpeg: ffmpegPath)
         }
         if prepared.conversionFailed {
             let problem = DownloadIssue("Файл сохранён в исходном формате. Не получилось преобразовать видео в H.264.")
@@ -1958,11 +1995,12 @@ final class DownloadManager: ObservableObject {
 
     /// The staging folder of a download that ended without a finished file.
     private func removeEmptyStaging() {
-        guard let staging = stagingDir else { return }
-        let left = (try? FileManager.default.contentsOfDirectory(atPath: staging.path)) ?? []
-        if left.isEmpty {
-            try? FileManager.default.removeItem(at: staging)
-            stagingDir = nil
+        // rmdir only succeeds for an empty directory, even if the disk is
+        // unplugged or another process adds a file during cleanup.
+        if let staging = stagingDir, rmdir(staging.path) == 0 { stagingDir = nil }
+        if let workspaceID, workRoot.lastPathComponent == ".Scorpena-" + workspaceID.uuidString {
+            rmdir(workRoot.appendingPathComponent("temp").path)
+            rmdir(workRoot.path)
         }
     }
 

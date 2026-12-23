@@ -3,6 +3,7 @@ import AppKit
 import AVFoundation
 import AVKit
 import Combine
+import QuartzCore
 
 /// A public, directly seekable format the system player can try without browser credentials.
 struct ProgressivePreview {
@@ -36,10 +37,31 @@ struct ProgressivePreview {
 
 /// The link field of the clip window.
 final class LinkField: ObservableObject {
-    /// The clip window's own field. It keeps what was in it until the program is closed — nothing is
-    /// copied into it from the other windows (that used to start preparing a preview by itself).
+    /// Independent of the main field. Only an explicit history action passes a link to this window.
     static let clip = LinkField()
     @Published var text = ""
+}
+
+enum TrimWindowLayout {
+    static let preferred = CGSize(width: 660, height: 724)
+    // Keep room for the controls and a usable player even on exceptionally short screens.
+    static let minimumEditorHeight: CGFloat = 580
+
+    static func contentSize(available: CGSize) -> CGSize {
+        CGSize(width: min(preferred.width, floor(available.width)),
+               height: min(preferred.height, floor(available.height)))
+    }
+
+    static func fit(_ window: NSWindow, in visibleFrame: NSRect) {
+        let available = window.contentRect(forFrameRect: visibleFrame).size
+        let size = contentSize(available: available)
+        guard size.width > 0, size.height > 0, window.contentLayoutRect.size != size else { return }
+        window.setContentSize(size)
+        var frame = window.frame
+        frame.origin.x = max(visibleFrame.minX, min(frame.minX, visibleFrame.maxX - frame.width))
+        frame.origin.y = max(visibleFrame.minY, min(frame.minY, visibleFrame.maxY - frame.height))
+        window.setFrameOrigin(frame.origin)
+    }
 }
 
 final class TrimPanel {
@@ -51,36 +73,56 @@ final class TrimPanel {
         return asset.url
     }
     private var closeObserver: NSObjectProtocol?
+    private var screenObserver: AnyCancellable?
     private var keyMonitor: Any?
     private var clickMonitor: Any?
 
-    func show() {
+    func show(from historyItem: HistoryItem? = nil) {
         NSApp.activate(ignoringOtherApps: true)
         if let window, window.isVisible {
+            if let historyItem { model?.openFromHistory(historyItem) }
             window.makeKeyAndOrderFront(nil)
             return
         }
         let model = TrimModel()
         self.model = model
+        if let historyItem { model.openFromHistory(historyItem) }
         let hosting = NSHostingController(
             rootView: TrimView(model: model, onClose: { [weak self] in self?.window?.close() })
         )
+        hosting.sizingOptions = []
         let win = NSWindow(contentViewController: hosting)
         win.styleMask = [.titled, .closable]
         win.setLocalizedTitle("Вырезать фрагмент")
         win.isReleasedWhenClosed = false
         win.isRestorable = false
-        win.setContentSize(NSSize(width: 660, height: 706))
+        if let screen = win.screen ?? NSScreen.main {
+            TrimWindowLayout.fit(win, in: screen.visibleFrame)
+        } else {
+            win.setContentSize(TrimWindowLayout.preferred)
+        }
         win.centerExactlyOnScreen()
         win.makeKeyAndOrderFront(nil)
         window = win
+        let notifications = NotificationCenter.default
+        screenObserver = notifications.publisher(for: NSWindow.didChangeScreenNotification, object: win)
+            .merge(with: notifications.publisher(for: NSApplication.didChangeScreenParametersNotification))
+            .sink { [weak win] _ in
+                guard let win, let screen = win.screen else { return }
+                TrimWindowLayout.fit(win, in: screen.visibleFrame)
+            }
         // Keys, as on YouTube, while a time is not being typed in:
         //  Space — play, pause;  ← / → — 5 s back / forward (Shift: 1 s);  , / . — one frame;
         //  0–9 — jump to that tenth of the video.
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak win] event in
-            guard let self, let win, event.window === win, let model = self.model, model.previewReady,
-                  !(win.firstResponder is NSTextView),
-                  !event.modifierFlags.contains(.command), !event.modifierFlags.contains(.control) else { return event }
+            guard let self, let win, event.window === win, let model = self.model,
+                  !(win.firstResponder is NSTextView) else { return event }
+            let modifiers = event.modifierFlags.intersection([.command, .shift, .control, .option])
+            if event.keyCode == 6, modifiers == .command {       // ⌘Z on any keyboard layout
+                model.undoMarks()
+                return nil
+            }
+            guard model.previewReady, !modifiers.contains(.command), !modifiers.contains(.control) else { return event }
             let shift = event.modifierFlags.contains(.shift)
             // The key codes do not depend on the keyboard layout.
             let digits: [UInt16: Int] = [29: 0, 18: 1, 19: 2, 20: 3, 21: 4, 23: 5, 22: 6, 26: 7, 28: 8, 25: 9,
@@ -119,9 +161,12 @@ final class TrimPanel {
             self?.keyMonitor = nil
             if let monitor = self?.clickMonitor { NSEvent.removeMonitor(monitor) }
             self?.clickMonitor = nil
+            self?.screenObserver = nil
             self?.model?.shutdown()
             self?.model = nil
             self?.window = nil
+            if let observer = self?.closeObserver { NotificationCenter.default.removeObserver(observer) }
+            self?.closeObserver = nil
         }
     }
 }
@@ -265,6 +310,7 @@ final class TrimModel: ObservableObject {
     private var playingTempDir: URL?
     private var editingKey = ""
     private var loadedKey = ""
+    private var pendingHistoryPosition: Double?
     private var timeObserver: Any?
     private var playerObservation: AnyCancellable?
     private var bufferObservation: AnyCancellable?
@@ -324,6 +370,35 @@ final class TrimModel: ObservableObject {
 
     // MARK: Loading the viewing copy
 
+    /// Use the original video, even if the exported file has since been deleted.
+    func openFromHistory(_ item: HistoryItem) {
+        guard !item.isPlaylist, ContentView.isCheckable(item.url) else { return }
+        LinkField.clip.text = item.url
+        // Two entries can be different cuts of the same video. Keep its player
+        // or in-flight preview, but discard the previous loop and marks.
+        player?.pause()
+        clipPlayback = .inactive
+        job?.resumePosition = nil
+        clearMarkHistory()
+        typedByUser = false
+        start = 0
+        end = duration
+        startText = ClipSection.mark(start)
+        endText = ClipSection.mark(end)
+        pendingHistoryPosition = item.trimPosition
+        if previewReady && !refreshing {
+            seekToHistoryPosition()
+        } else {
+            load()
+        }
+    }
+
+    private func seekToHistoryPosition() {
+        guard let time = pendingHistoryPosition, previewReady else { return }
+        pendingHistoryPosition = nil
+        seek(to: time >= 0 && time < duration ? time : 0)
+    }
+
     func linkChanged() {
         guard linkIsUsable else { manager.resetProbe(); return }
         if loadedKey != editingKey { load() }
@@ -333,6 +408,8 @@ final class TrimModel: ObservableObject {
         cancelLoad()
         removePlayer()
         loadedKey = ""
+        pendingHistoryPosition = nil
+        clearMarkHistory()
         issue = nil
         queuedNote = nil
         duplicateNote = false
@@ -727,6 +804,7 @@ final class TrimModel: ObservableObject {
             }
         }
         phase = duration > 0 ? .ready : .failed(tr("Не получилось открыть ролик для просмотра."), diskAccess: false)
+        seekToHistoryPosition()
     }
 
     /// Remember the parts reported for this preview and keep gaps that have never been buffered.
@@ -841,20 +919,66 @@ final class TrimModel: ObservableObject {
     /// The two marks never cross: the start stays at least this far before the end.
     private let minimumGap = 0.2
 
+    // Keep the original precision of both marks. A single action can move either or both.
+    private enum MarkEdit { case startField, endField, startHandle, endHandle, setHere }
+    private var markEdit: (kind: MarkEdit, before: ClipSection)?
+    private var markHistory: [ClipSection] = []
+
+    private func clearMarkHistory() {
+        markEdit = nil
+        markHistory.removeAll()
+    }
+
+    private func beginMarkEdit(_ kind: MarkEdit) {
+        guard markEdit?.kind != kind else { return }
+        finishMarkEdit()
+        markEdit = (kind, ClipSection(start: start, end: end))
+    }
+
+    // Coalesce all the events from one drag or one edit of a time field.
+    func finishMarkEdit() {
+        guard let before = markEdit?.before else { return }
+        markEdit = nil
+        guard ClipSection.hundredths(before.start) != ClipSection.hundredths(start) ||
+              ClipSection.hundredths(before.end) != ClipSection.hundredths(end) else { return }
+        markHistory.append(before)
+    }
+
+    func undoMarks() {
+        finishMarkEdit()
+        guard let previous = markHistory.popLast() else { return }
+        // Before the preview loads, zero stands in for the as-yet unknown end.
+        start = previous.start
+        end = previous.end == 0 ? duration : previous.end
+        startText = ClipSection.mark(start)
+        endText = ClipSection.mark(end)
+        typedByUser = true
+    }
+
     /// «Начало здесь»: if the video is already past the end mark, the end moves to the very end.
-    func markStartHere() { place(start: current, pushingEnd: true) }
+    func markStartHere() {
+        beginMarkEdit(.setHere)
+        place(start: current, pushingEnd: true)
+        finishMarkEdit()
+    }
 
     /// «Конец здесь»: if the video is before the start mark, the start moves to the very beginning.
-    func markEndHere() { place(end: current, pushingStart: true) }
+    func markEndHere() {
+        beginMarkEdit(.setHere)
+        place(end: current, pushingStart: true)
+        finishMarkEdit()
+    }
 
     /// Dragging a handle: it stops against the other one.
     func dragStart(_ time: Double) {
+        beginMarkEdit(.startHandle)
         start = min(max(0, time), max(0, end - minimumGap))
         startText = ClipSection.mark(start)
         seek(to: start)
     }
 
     func dragEnd(_ time: Double) {
+        beginMarkEdit(.endHandle)
         end = max(min(duration, time), min(duration, start + minimumGap))
         endText = ClipSection.mark(end)
         seek(to: end)
@@ -880,23 +1004,23 @@ final class TrimModel: ObservableObject {
 
     /// Typing a time: it counts at once (so «Скачать фрагмент» can be pressed right after typing).
     func startTextEdited() {
+        beginMarkEdit(.startField)
         if let value = ClipSection.parse(startText) { start = max(0, value); typedByUser = true }
     }
 
     func endTextEdited() {
+        beginMarkEdit(.endField)
         if let value = ClipSection.parse(endText) { end = max(0, value); typedByUser = true }
     }
 
     func commitStartText() {
-        guard let value = ClipSection.parse(startText) else { return }
-        typedByUser = true
-        start = value
+        startTextEdited()
+        finishMarkEdit()
     }
 
     func commitEndText() {
-        guard let value = ClipSection.parse(endText) else { return }
-        typedByUser = true
-        end = value
+        endTextEdited()
+        finishMarkEdit()
     }
 
     /// A step back or forward in the video.
@@ -999,12 +1123,34 @@ struct TrimView: View {
     }
 
     var body: some View {
+        GeometryReader { proxy in
+            let width = TrimWindowLayout.preferred.width
+            let height = max(proxy.size.height, TrimWindowLayout.minimumEditorHeight)
+            let axes: Axis.Set = [proxy.size.width < width ? .horizontal : [],
+                                  proxy.size.height < height ? .vertical : []]
+            ScrollView(axes) {
+                editor.frame(width: width, height: height)
+            }
+        }
+        .frame(idealWidth: TrimWindowLayout.preferred.width, idealHeight: TrimWindowLayout.preferred.height)
+        .onAppear { model.linkChanged() }
+        // Once the window starts working on the video, the cursor leaves the link field, so the keys work.
+        .onChange(of: workStarted) { started in if started { linkFocused = false } }
+        // If it didn't start (say, a half-typed link), the cursor leaves by itself 2 s after the last change.
+        .task(id: link.text) {
+            guard model.linkIsUsable else { return }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            if !Task.isCancelled { linkFocused = false }
+        }
+    }
+
+    private var editor: some View {
         VStack(spacing: 14) {
             VStack(spacing: 4) {
                 linkField
                 // The same line as under the main window's field.
                 let hint = ContentView.linkHint(link.text)
-                HStack {
+                HStack(spacing: 0) {
                     Text(hint?.text ?? " ").foregroundStyle(hint?.color ?? .secondary).opacity(hint == nil ? 0 : 1)
                     Spacer(minLength: 0)
                 }
@@ -1025,16 +1171,6 @@ struct TrimView: View {
             bottomRow
         }
         .padding(EdgeInsets(top: 20, leading: 24, bottom: 18, trailing: 24))
-        .frame(width: 660, height: 724)
-        .onAppear { model.linkChanged() }
-        // Once the window starts working on the video, the cursor leaves the link field, so the keys work.
-        .onChange(of: workStarted) { started in if started { linkFocused = false } }
-        // If it didn't start (say, a half-typed link), the cursor leaves by itself 2 s after the last change.
-        .task(id: link.text) {
-            guard model.linkIsUsable else { return }
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            if !Task.isCancelled { linkFocused = false }
-        }
     }
 
     private var workStarted: Bool {
@@ -1063,8 +1199,7 @@ struct TrimView: View {
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color(nsColor: .separatorColor)))
     }
 
-    /// The frame is always 16:9 and as wide as the window; whatever is inside (a message, the video)
-    /// is laid over it and can never change its shape.
+    /// Only the 16:9 player shrinks when vertical space is limited.
     private var playerArea: some View {
         Color.clear
             .frame(maxWidth: .infinity)
@@ -1076,6 +1211,7 @@ struct TrimView: View {
                         .font(.caption2)
                         .foregroundStyle(.white.opacity(0.6))
                         .padding(8)
+                        .padding(.trailing, 42)  // Keep the keyboard hint clear as the player narrows.
                 }
             }
             .overlay(alignment: .bottomTrailing) { KeysHint() }
@@ -1264,7 +1400,7 @@ struct TrimView: View {
                 }
                 .buttonStyle(SoftPillStyle())
                 .disabled(!model.previewReady || !model.sectionIsValid)
-                Spacer()
+                Spacer(minLength: 8)
                 Button { onClose() } label: { Text(tr("Закрыть")).lineLimit(1).fixedSize() }
                     .buttonStyle(SoftPillStyle())
                 Button {
@@ -1281,95 +1417,328 @@ struct TrimView: View {
 
 // MARK: - Timeline with two handles
 
+/// A viewport changes only the mapping between the timeline and the source.
+struct TimelineViewport: Equatable {
+    private(set) var offset = 0.0
+    private(set) var span = 1.0
+    var zoomed: Bool { span < 1 }
+
+    mutating func zoom(by factor: Double, around anchor: Double, duration: Double) {
+        guard duration.isFinite, duration > 1, factor.isFinite, factor > 0 else { return }
+        let next = min(1, max(1 / duration, span / factor))
+        offset = min(1 - next, max(0, offset + (span - next) * min(1, max(0, anchor))))
+        span = next
+    }
+
+    mutating func pan(by fraction: Double) {
+        offset = min(1 - span, max(0, offset + fraction * span))
+    }
+
+    func range(_ duration: Double) -> ClosedRange<Double> {
+        (offset * duration)...(min(1, offset + span) * duration)
+    }
+
+    mutating func center(on time: Double, duration: Double) {
+        guard zoomed, duration > 0, time.isFinite else { return }
+        offset = min(1 - span, max(0, time / duration - span / 2))
+    }
+
+    /// Only ease the return from a manually chosen position. From then on the
+    /// scale follows the player's clock exactly, including stalls and loops.
+    func playbackFrame(at time: Double, from start: Double, duration: Double, elapsed: TimeInterval) -> Self {
+        guard zoomed, duration > 0, time.isFinite else { return self }
+        var frame = self
+        frame.center(on: time, duration: duration)
+        if elapsed < 0.2, range(duration).contains(start) {
+            // Ease only the initial displacement, never the player's own movement.
+            var initial = self
+            initial.center(on: start, duration: duration)
+            let t = max(0, elapsed / 0.2)
+            let shift = (offset - initial.offset) * (1 - t * t * (3 - 2 * t))
+            frame.offset = min(1 - span, max(0, frame.offset + shift))
+        }
+        return frame
+    }
+
+    mutating func reveal(_ time: Double, duration: Double) {
+        guard zoomed, duration > 0, !range(duration).contains(time) else { return }
+        offset = min(1 - span, max(0, time / duration - span * 0.2))
+    }
+}
+
+/// Listen only over this timeline. Mouse clicks and mark drags stay with SwiftUI.
+private struct TimelineScroll: NSViewRepresentable {
+    let scroll: (NSEvent, CGPoint) -> Void
+    func makeNSView(context: Context) -> Listener { Listener() }
+    func updateNSView(_ view: Listener, context: Context) { view.scroll = scroll }
+
+    final class Listener: NSView {
+        override var isFlipped: Bool { true }
+        var scroll: ((NSEvent, CGPoint) -> Void)?
+        private var monitor: Any?
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .magnify]) { [weak self] event in
+                guard let self, let window = self.window, event.window === window,
+                      !self.isHiddenOrHasHiddenAncestor else { return event }
+                let location = self.convert(event.locationInWindow, from: nil)
+                guard self.visibleRect.contains(location) else { return event }
+                self.scroll?(event, location)
+                return nil
+            }
+        }
+        deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
+    }
+}
+
 private struct TrimTimeline: View {
-    @ObservedObject private var languageSettings = LanguageSettings.shared   // texts below are looked up on every redraw
+    @ObservedObject private var languageSettings = LanguageSettings.shared
     @ObservedObject var model: TrimModel
-    private let handleWidth: CGFloat = 12
-    private enum DragTarget { case start(Double), end(Double), playhead }
-    @State private var dragTarget: DragTarget?
+    private let handleWidth = TimelineRuler.inset * 2
+    @State private var dragTarget: TimelineRuler.DragTarget?
+    @State private var viewport = TimelineViewport()
+    @State private var follow: (since: TimeInterval, start: Double)?
+    @State private var pointer: CGPoint?
 
     var body: some View {
-        VStack(spacing: 4) {
-            GeometryReader { proxy in
-                let width = proxy.size.width
-                let usable = max(1, width - handleWidth)
-                let scale = model.duration > 0 ? usable / model.duration : 0
-                ZStack(alignment: .leading) {
-                    // The whole video.
-                    Capsule().fill(Color.primary.opacity(0.12)).frame(height: 6)
-                        .padding(.horizontal, handleWidth / 2)
-                    // A separate lane stays visible even when the whole clip is selected.
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.primary.opacity(0.10))
-                        ForEach(model.bufferedRanges, id: \.self) { range in
-                            Capsule().fill(Color.primary.opacity(0.38))
-                                .frame(width: CGFloat(range.upperBound - range.lowerBound) * scale, height: 3)
-                                .offset(x: CGFloat(range.lowerBound) * scale)
-                        }
-                    }
-                    .frame(width: usable, height: 3)
-                    .clipShape(Capsule())
-                    .offset(x: handleWidth / 2, y: 7)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                    // The wanted part.
-                    Capsule().fill(Color.accentColor)
-                        .frame(width: max(0, CGFloat(model.end - model.start) * scale), height: 6)
-                        .offset(x: handleWidth / 2 + CGFloat(model.start) * scale)
-                    // Where the video is now.
-                    Rectangle().fill(Color.primary)
-                        .frame(width: 2, height: 30)
-                        .offset(x: handleWidth / 2 + CGFloat(model.current) * scale - 1)
-                        .allowsHitTesting(false)
-                    handle(at: model.start, scale: scale)
-                    handle(at: model.end, scale: scale)
-                }
-                .frame(height: 34)
-                .contentShape(Rectangle())
-                .gesture(trackGesture(scale: max(scale, 0.0001)))
+        GeometryReader { proxy in
+            let animate = viewport.zoomed && model.isPlaying && dragTarget == nil
+            TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !animate)) { _ in
+                let time = displayTime
+                let visible = displayedViewport(at: time).range(model.duration)
+                timeline(TimelineRuler(visible: visible, width: proxy.size.width), current: time)
             }
-            .frame(height: 34)
-            HStack {
-                Text(ClipSection.clock(0))
-                Spacer()
-                Text(trf("Сейчас %@ из %@", ClipSection.clock(model.current), ClipSection.clock(model.duration)))
-                Spacer()
-                Text(ClipSection.clock(model.duration))
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .monospacedDigit()
+        }
+        .frame(height: TimelineRuler.height)
+        .onChange(of: model.link) { _ in
+            viewport = TimelineViewport()
+            follow = nil
+            dragTarget = nil
+            pointer = nil
+        }
+        .onChange(of: model.isPlaying) { playing in
+            if playing { followPlayback() } else { freezeScale() }
+        }
+        .onChange(of: model.current) { time in
+            guard !model.isPlaying, follow == nil, dragTarget == nil else { return }
+            viewport.reveal(time, duration: model.duration)
         }
     }
 
-    private func trackGesture(scale: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 0)
+    // Sample only the zoomed ruler at display cadence. The editor's regular
+    // 40 ms observer still handles editing, keyboard stepping and paused seeks.
+    private var displayTime: Double {
+        if viewport.zoomed, model.isPlaying, dragTarget == nil,
+           let player = model.player, player.timeControlStatus == .playing {
+            let time = player.currentTime().seconds
+            if time.isFinite { return min(model.duration, max(0, time)) }
+        }
+        return min(model.duration, max(0, model.current))
+    }
+
+    private func displayedViewport(at time: Double) -> TimelineViewport {
+        guard let follow else { return viewport }
+        return viewport.playbackFrame(at: time, from: follow.start, duration: model.duration,
+                                      elapsed: CACurrentMediaTime() - follow.since)
+    }
+
+    private func freezeScale() {
+        guard follow != nil else { return }
+        viewport = displayedViewport(at: displayTime)
+        follow = nil
+    }
+
+    private func followPlayback() {
+        guard model.isPlaying, viewport.zoomed, dragTarget == nil else { return }
+        follow = (CACurrentMediaTime(), displayTime)
+    }
+
+    private func timeline(_ ruler: TimelineRuler, current: Double) -> some View {
+        ZStack(alignment: .topLeading) {
+            track(ruler)
+                .frame(height: TimelineRuler.rowHeight)
+                .padding(.top, TimelineRuler.rowHeight)
+                .contentShape(Rectangle())
+                .gesture(trackGesture(ruler))
+            if model.previewReady, model.duration > 0 {
+                readouts(ruler, current: current)
+            }
+        }
+        .frame(width: ruler.width, height: TimelineRuler.height, alignment: .topLeading)
+        .contentShape(Rectangle())
+        .background(TimelineScroll { event, point in scroll(event, at: point, ruler: ruler) })
+        .onContinuousHover { phase in
+            switch phase {
+            case .active(let point): pointer = point
+            case .ended: pointer = nil
+            }
+        }
+    }
+
+    private func track(_ ruler: TimelineRuler) -> some View {
+        let visible = ruler.visible, scale = ruler.scale
+        return ZStack(alignment: .leading) {
+            Capsule().fill(Color.primary.opacity(0.12)).frame(height: 6)
+                .padding(.horizontal, TimelineRuler.inset)
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.10))
+                ForEach(model.bufferedRanges, id: \.self) { range in
+                    segment(range.lowerBound, range.upperBound, visible, scale, height: 3,
+                            color: Color.primary.opacity(0.38))
+                }
+            }
+            .frame(width: ruler.usable, height: 3)
+            .clipShape(Capsule())
+            .offset(x: TimelineRuler.inset, y: 7)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            segment(model.start, model.end, visible, scale, height: 6, color: .accentColor)
+                .offset(x: TimelineRuler.inset)
+            if visible.contains(model.start) { handle(at: model.start - visible.lowerBound, scale: scale) }
+            if visible.contains(model.end) { handle(at: model.end - visible.lowerBound, scale: scale) }
+        }
+    }
+
+    @ViewBuilder private func readouts(_ ruler: TimelineRuler, current: Double) -> some View {
+        let hours = model.duration >= 3600
+        let live = TimelineRuler.stamp(current, hours: hours)
+        let side = ruler.side(of: current)
+        let box = ruler.labelFrame(at: ruler.x(current), width: badgeWidth(live) + (side == nil ? 0 : 16))
+        let hover = hoverTime(ruler, avoiding: side == nil ? nil : box)
+        let other = hover.map { TimelineRuler.stamp($0, hours: hours) }
+        let hint = other.flatMap { text in
+            text == live ? nil : ruler.labelFrame(at: pointer?.x ?? 0, width: badgeWidth(text), avoiding: box)
+        }
+
+        TimelineGraduations(ruler: ruler, showsEnd: ruler.visible.upperBound == model.duration,
+                            currentFrame: box, hoverFrame: hint)
+            .frame(height: 28)
+        if let hint, let hover, let other {
+            let x = ruler.x(hover)
+            Path { path in
+                let anchor = min(hint.maxX - 6, max(hint.minX + 6, x))
+                path.move(to: CGPoint(x: anchor, y: 18))
+                path.addLine(to: CGPoint(x: x, y: 28))
+                path.addLine(to: CGPoint(x: x, y: 50))
+            }
+            .stroke(Color.primary.opacity(0.45), lineWidth: 1)
+            .allowsHitTesting(false)
+            badge(other, side: nil, width: hint.width, secondary: true)
+                .offset(x: hint.minX)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+        if let side {
+            Button {
+                viewport.center(on: current, duration: model.duration)
+                followPlayback()
+                pointer = nil
+            } label: {
+                badge(live, side: side, width: box.width)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(trf("Сейчас %@ из %@", live, ClipSection.clock(model.duration)))
+            .offset(x: box.minX)
+        } else {
+            Rectangle().fill(Color.primary)
+                .frame(width: 2, height: 33)
+                .offset(x: ruler.x(current) - 1, y: 18)
+                .allowsHitTesting(false)
+            badge(live, side: nil, width: box.width)
+                .offset(x: box.minX)
+                .allowsHitTesting(false)
+                .accessibilityLabel(trf("Сейчас %@ из %@", live, ClipSection.clock(model.duration)))
+        }
+    }
+
+    private func hoverTime(_ ruler: TimelineRuler, avoiding button: CGRect?) -> Double? {
+        guard let pointer, dragTarget == nil else { return nil }
+        if let button, button.contains(pointer) { return nil }
+        return ruler.time(pointer.x)
+    }
+
+    private func badgeWidth(_ text: String) -> CGFloat { CGFloat(text.count) * 7 + 12 }
+
+    private func badge(_ text: String, side: TimelineRuler.Side?, width: CGFloat,
+                       secondary: Bool = false) -> some View {
+        HStack(spacing: 5) {
+            if side == .left { Image(systemName: "chevron.left").font(.system(size: 11, weight: .bold)) }
+            Text(verbatim: text).font(.system(size: 11, weight: .semibold).monospacedDigit())
+            if side == .right { Image(systemName: "chevron.right").font(.system(size: 11, weight: .bold)) }
+        }
+        .frame(width: width, height: 18)
+        .foregroundStyle(secondary ? Color.primary : Color(nsColor: .windowBackgroundColor))
+        .background(RoundedRectangle(cornerRadius: 5).fill(secondary ? Color.primary.opacity(0.12) : Color.primary))
+    }
+
+    private func scroll(_ event: NSEvent, at point: CGPoint, ruler: TimelineRuler) {
+        guard model.previewReady, dragTarget == nil else { return }
+        // A zero-delta end-of-scroll event must not undo a manual horizontal pan.
+        if event.type == .scrollWheel && event.scrollingDeltaX == 0 && event.scrollingDeltaY == 0 { return }
+        if event.type == .magnify && event.magnification == 0 { return }
+        // A wheel or pinch can arrive without a preceding mouseMoved event.
+        if event.type == .magnify || event.momentumPhase.isEmpty { pointer = point }
+        let anchor = (point.x - TimelineRuler.inset) / ruler.usable
+        freezeScale()
+        if event.type == .magnify {
+            viewport.zoom(by: exp(Double(event.magnification) * 2.5), around: anchor, duration: model.duration)
+        } else {
+            let dx = event.scrollingDeltaX, dy = event.scrollingDeltaY
+            let precise = event.hasPreciseScrollingDeltas
+            if abs(dx) > abs(dy) || event.modifierFlags.contains(.shift) {
+                let delta = abs(dx) > abs(dy) ? dx : dy
+                viewport.pan(by: -delta * (precise ? 1 / ruler.usable : 0.1))
+                // Let the user inspect another part until they seek or resume.
+                return
+            } else {
+                let step = dy * (precise ? 0.009 : 0.25)
+                viewport.zoom(by: exp(Double(min(1, max(-1, step)))), around: anchor, duration: model.duration)
+            }
+        }
+        followPlayback()
+    }
+
+    private func segment(_ start: Double, _ end: Double, _ visible: ClosedRange<Double>,
+                         _ scale: CGFloat, height: CGFloat, color: Color) -> some View {
+        let left = min(visible.upperBound, max(start, visible.lowerBound))
+        let right = min(visible.upperBound, end)
+        return Capsule().fill(color)
+            .frame(width: max(0, right - left) * scale, height: height)
+            .offset(x: (left - visible.lowerBound) * scale)
+    }
+
+    private func trackGesture(_ ruler: TimelineRuler) -> some Gesture {
+        let visible = ruler.visible, scale = ruler.scale
+        return DragGesture(minimumDistance: 0)
             .onChanged { value in
                 let delta = value.translation.width
                 if dragTarget == nil {
-                    // A plain click never shifts a mark, even on a very long video.
-                    guard abs(delta) >= 3 else { return }
-                    let x = value.startLocation.x - handleWidth / 2
-                    let nearStart = abs(x - CGFloat(model.start) * scale) <= handleWidth / 2
-                    let nearEnd = abs(x - CGFloat(model.end) * scale) <= handleWidth / 2
-                    // When a short selection hides one handle under the other, pull them apart.
-                    if nearStart && (!nearEnd || delta < 0) { dragTarget = .start(model.start) }
-                    else if nearEnd { dragTarget = .end(model.end) }
-                    else { dragTarget = .playhead }
+                    freezeScale()
+                    dragTarget = ruler.dragTarget(from: value.startLocation, delta: delta,
+                                                  start: model.start, end: model.end)
+                }
+                func shifted(_ initial: Double) -> Double {
+                    min(visible.upperBound, max(visible.lowerBound, initial + delta / scale))
                 }
                 switch dragTarget {
-                case .start(let initial): model.dragStart(initial + Double(delta / scale))
-                case .end(let initial): model.dragEnd(initial + Double(delta / scale))
-                case .playhead: model.seek(to: Double((value.location.x - handleWidth / 2) / scale))
+                case .start(let initial): model.dragStart(shifted(initial))
+                case .end(let initial): model.dragEnd(shifted(initial))
+                case .playhead: model.seek(to: ruler.time(value.location.x))
                 case nil: break
                 }
             }
             .onEnded { value in
-                defer { dragTarget = nil }
-                guard dragTarget == nil else { return }
-                let x = value.startLocation.x - handleWidth / 2
-                let onStart = abs(x - CGFloat(model.start) * scale) <= handleWidth / 2
-                model.clickTimeline(at: onStart ? model.start : Double(x / scale))
+                if dragTarget == nil {
+                    model.clickTimeline(at: ruler.clickTime(at: value.startLocation.x, start: model.start))
+                } else {
+                    model.finishMarkEdit()
+                }
+                dragTarget = nil
+                followPlayback()
             }
     }
 

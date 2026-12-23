@@ -123,6 +123,9 @@ func trf(_ russianFormat: String, _ args: CVarArg...) -> String {
 
 enum Translations {
     static let en: [String: String] = [
+        "На диске недостаточно места.": "Not enough disk space.",
+        "Освободи ещё %@ или выбери другой диск.": "Free up another %@ or choose a different disk.",
+        "Выбрать диск": "Choose Disk",
         "Файл сохранён в исходном формате. Не получилось преобразовать видео в H.264.": "The file was saved in its original format. It couldn’t be converted to H.264.",
         "Не получилось преобразовать видео": "Couldn’t convert the video",
         "Эфир начнётся сегодня в %@. Записи пока нет.": "The stream starts today at %@. No recording is available yet.",
@@ -136,6 +139,10 @@ enum Translations {
         "Для скачивания требуется вход в аккаунт:\n\nСайт отдаёт это видео только при входе в аккаунт. Войди на сайт в браузере и повтори.": "Sign-in required:\n\nThis site provides the video only to signed-in users. Sign in using your browser and try again.",
         "Для этого видео нужна платная подписка на канал.": "This video requires a paid channel membership.",
         "Доступные страны": "Available countries",
+        "Есть незавершённые загрузки": "Unfinished downloads",
+        "После запуска загрузки останутся на паузе": "Downloads will stay paused when you reopen the app",
+        "На паузе: %d · в очереди: %d · готово: %d": "Paused: %d · in the queue: %d · done: %d",
+        "Загрузок идёт: %d · на паузе: %d · в очереди: %d · готово: %d": "Downloading: %d · paused: %d · in the queue: %d · done: %d",
         "Есть незавершённая загрузка": "A download is unfinished",
         "Загрузка останется на паузе после запуска": "The download will stay paused when you reopen the app",
         "Извлечь и переместить в Корзину": "Eject and move to Trash",
@@ -317,6 +324,9 @@ enum Translations {
         "Ставлю обновление…": "Installing the update…",
         "Сейчас программа перезапустится.": "The app is about to restart.",
         "Готово! Теперь у тебя версия %@ ✅": "Done! You now have version %@ ✅",
+        "Масштабирование шкалы времени для точной обрезки видео.": "Timeline zoom for precise video trimming.",
+        "Изменение порядка загрузок перетаскиванием.": "Drag-and-drop reordering of downloads.",
+        "И ещё множество полезных улучшений.": "And many more useful improvements.",
         "Повышена стабильность работы и исправлены ошибки.": "Improved stability and fixed bugs.",
         "Исправлен критический баг с обновлением.": "Fixed a critical bug when updating the app.",
         "Отлично": "Great",

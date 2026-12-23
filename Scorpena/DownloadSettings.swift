@@ -226,6 +226,15 @@ struct ClipSection: Codable, Hashable {
         return "*\(seconds(start))-\(seconds(end))"
     }
 
+    /// FFmpeg sees clip-relative timestamps. Match the two rounded marks sent to yt-dlp.
+    var audioFadeFilter: String? {
+        let duration = Self.hundredths(end) - Self.hundredths(start)
+        guard duration > 0, duration <= Int.max / 10 else { return nil }
+        let fadeMS = 5
+        let fadeOutMS = duration * 10 - fadeMS
+        return "afade=t=in:d=\(fadeMS)ms,afade=t=out:st=\(fadeOutMS)ms:d=\(fadeMS)ms"
+    }
+
     /// «1:07» or «1:02:03» for the fields of the clip window.
     static func clock(_ t: Double) -> String {
         let s = max(0, Int(t.rounded()))

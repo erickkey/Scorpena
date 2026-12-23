@@ -21,7 +21,7 @@ private struct ActiveDownloadKey: Hashable {
 struct QueuedDownload: Identifiable {
     private(set) var id = UUID()
     let url: String
-    let destination: URL
+    var destination: URL
     let maxHeight: Int?
     let audioOnly: Bool
     let stripAudio: Bool
@@ -41,6 +41,8 @@ struct QueuedDownload: Identifiable {
     var expectedBytes: Int64? = nil
     /// An actual resolution offered for this video. Playlist selections are height limits.
     var exactHeight: Bool? = nil
+    /// Optional private staging area on the selected volume, retained across pauses.
+    var workspaceID: UUID? = nil
 
     var title: String { URL(string: url)?.host ?? url }
     var formatLabel: String { audioOnly ? audioFormat.title : videoFormat.title }
@@ -122,11 +124,24 @@ final class DownloadQueue: ObservableObject {
     var badgeLabel: String? { pendingCount > 0 ? String(pendingCount) : nil }
 
     var managers: [DownloadManager] { (primary.map { [$0] } ?? []) + extras }
-    var onlyPaused: Bool {
-        !running.isEmpty && items.isEmpty && running.allSatisfy { $0.manager.isPaused }
+    // Paused jobs occupy slots, but neither they nor the jobs behind them are transferring data.
+    var downloadingCount: Int { managers.filter(\.isRunning).count }
+    var pausedCount: Int { managers.filter(\.isPaused).count }
+    var hasRunningDownloads: Bool { downloadingCount > 0 }
+    var onlyPaused: Bool { !hasRunningDownloads && hasPaused }
+    var busyCount: Int { downloadingCount + pausedCount }
+
+    var batchStatus: String {
+        let active = downloadingCount, paused = pausedCount
+        if paused == 0 {
+            return trf("Загрузок идёт: %d · в очереди: %d · готово: %d", active, items.count, batchDone)
+        }
+        if active == 0 {
+            return trf("На паузе: %d · в очереди: %d · готово: %d", paused, items.count, batchDone)
+        }
+        return trf("Загрузок идёт: %d · на паузе: %d · в очереди: %d · готово: %d",
+                   active, paused, items.count, batchDone)
     }
-    var hasRunningDownloads: Bool { managers.contains { $0.isRunning } }
-    var busyCount: Int { managers.filter { $0.isRunning || $0.isPaused }.count }
 
     var canRemovePartials: Bool {
         restoringItems.isEmpty && pendingCount == 0 && busyCount == 0
@@ -183,6 +198,8 @@ final class DownloadQueue: ObservableObject {
         var paused: Bool?        // was on pause when saved
         var section: ClipSection?
         var exactHeight: Bool?
+        var expectedBytes: Int64?
+        var workspaceID: UUID?
     }
 
     private static var storeURL: URL {
@@ -215,7 +232,8 @@ final class DownloadQueue: ObservableObject {
                       playlistDone: $0.playlist.flatMap { playlistSucceeded[$0.id] },
                       preparedFile: $0.preparedFile,
                       paused: pausedIDs.contains($0.id) || startPaused.contains($0.id),
-                      section: $0.section, exactHeight: $0.exactHeight)
+                      section: $0.section, exactHeight: $0.exactHeight,
+                      expectedBytes: $0.expectedBytes, workspaceID: $0.workspaceID)
         }
         try JSONEncoder().encode(saved).write(to: url, options: .atomic)
     }
@@ -246,7 +264,8 @@ final class DownloadQueue: ObservableObject {
                                             folder: item.playlistFolder.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? destination)
                            },
                            section: item.section, preparedFile: item.preparedFile,
-                           resumedFromSaved: true, exactHeight: item.exactHeight)
+                           resumedFromSaved: true, expectedBytes: item.expectedBytes,
+                           exactHeight: item.exactHeight, workspaceID: item.workspaceID)
         }
         for item in saved {
             if let id = item.playlistID, let done = item.playlistDone, done > 0 {
@@ -407,7 +426,20 @@ final class DownloadQueue: ObservableObject {
         }
     }
 
+    /// Resolve both IDs when the drop completes. A slot may have opened during the drag.
+    func moveWaiting(_ id: UUID, relativeTo target: UUID, after: Bool) {
+        guard id != target, let from = items.firstIndex(where: { $0.id == id }),
+              let to = items.firstIndex(where: { $0.id == target }) else { return }
+        let index = to + (after ? 1 : 0) - (from < to ? 1 : 0)
+        guard index != from else { return }
+        var reordered = items
+        let moved = reordered.remove(at: from)
+        reordered.insert(moved, at: index)
+        items = reordered   // one queue.json write, with the full list
+    }
+
     func remove(_ id: UUID) {
+        clearSpaceWarning(id)
         let playlist = items.first { $0.id == id }?.playlist
         if items.contains(where: { $0.id == id }) { batchTotal = max(batchDone, batchTotal - 1) }
         items.removeAll { $0.id == id }
@@ -439,7 +471,7 @@ final class DownloadQueue: ObservableObject {
 
     /// Something is running that can be paused right now.
     var canPauseAll: Bool { managers.contains { $0.isRunning && $0.canPause } }
-    var hasPaused: Bool { managers.contains { $0.isPaused } }
+    var hasPaused: Bool { pausedCount > 0 }
 
     /// Pauses everything that is downloading (nothing is lost; «Продолжить все» carries on).
     func pauseAll() {
@@ -452,6 +484,8 @@ final class DownloadQueue: ObservableObject {
 
     /// Cancels what is running and empties the waiting list.
     func cancelAll() {
+        if let id = spaceDialog?.id { clearSpaceWarning(id) }
+        spaceNeeded.removeAll()
         let playlists = Set(items.compactMap { $0.playlist?.id })
         items.removeAll()
         batchTotal = batchDone + running.count
@@ -506,10 +540,78 @@ final class DownloadQueue: ObservableObject {
         return extra
     }
 
+    // MARK: Disk space
+
+    @Published private(set) var spaceNeeded: [UUID: Int64] = [:]
+    private var spaceDialog: (id: UUID, window: NSWindow)?
+    private var reservations: [DownloadSpace.Reservation] {
+        running.compactMap { job in
+            guard !job.manager.needsFolder, let bytes = job.item.estimatedDiskBytes, bytes > 0 else { return nil }
+            return .init(destination: job.item.destination, bytes: bytes, received: job.manager.receivedBytes,
+                         workingOnDestination: job.item.workspaceID != nil)
+        }
+    }
+
+    private func showSpaceWarning(for item: QueuedDownload, missing: Int64) {
+        spaceNeeded[item.id] = missing
+        if let dialog = spaceDialog, dialog.window.isVisible { return }
+        let view = DownloadSpaceView(missing: missing, title: previews[item.id]?.title ?? item.knownTitle ?? item.title,
+                                     retry: { [weak self] in self?.retrySpace(item.id) },
+                                     choose: { [weak self] in self?.chooseDisk(item.id) })
+        let window = makeDialogWindow(view)
+        spaceDialog = (item.id, window)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    private func clearSpaceWarning(_ id: UUID) {
+        if spaceDialog?.id == id {
+            spaceDialog?.window.close()
+            spaceDialog = nil
+        }
+        if spaceNeeded[id] != nil { spaceNeeded[id] = nil }
+    }
+
+    func chooseDisk(_ id: UUID) {
+        let picker = NSOpenPanel()
+        picker.title = tr("Выбрать диск")
+        picker.prompt = tr("Выбрать диск")
+        picker.directoryURL = URL(fileURLWithPath: "/Volumes", isDirectory: true)
+        picker.canChooseFiles = false
+        picker.canChooseDirectories = true
+        picker.allowsMultipleSelection = false
+        picker.canCreateDirectories = true
+        guard picker.runModal() == .OK, let folder = picker.url else { return }
+        retrySpace(id, destination: folder)
+    }
+
+    func retrySpace(_ id: UUID, destination: URL? = nil) {
+        guard spaceNeeded[id] != nil, let index = items.firstIndex(where: { $0.id == id }) else { return }
+        if let destination {
+            var item = items[index]
+            item.destination = destination
+            item.workspaceID = nil
+            items[index] = item
+        }
+        clearSpaceWarning(id)
+        startWhilePossible()
+    }
+
     private func startWhilePossible() {
         let limit = Self.maxParallel
-        while !items.isEmpty, busyCount < limit, let manager = idleManager() {
-            let item = items.removeFirst()
+        while busyCount < limit, let index = items.firstIndex(where: { spaceNeeded[$0.id] == nil }),
+              let manager = idleManager() {
+            var item = items[index]
+            if item.preparedFile == nil && !startPaused.contains(item.id) {
+                switch DownloadSpace.plan(for: item, active: reservations) {
+                case .missing(let bytes):
+                    showSpaceWarning(for: item, missing: bytes)
+                    continue
+                case .stageOnDestination:
+                    if item.workspaceID == nil { item.workspaceID = UUID() }
+                case .standard: break
+                }
+            }
+            items.remove(at: index)
             running.append(RunningJob(item: item, manager: manager))
             manager.recordsHistory = item.playlist == nil
             if let prepared = item.preparedFile {
@@ -521,7 +623,8 @@ final class DownloadQueue: ObservableObject {
                     url: item.url, destination: item.destination.path, maxHeight: item.maxHeight,
                     audioOnly: item.audioOnly, stripAudio: item.stripAudio,
                     videoFormat: item.videoFormat.rawValue, audioFormat: item.audioFormat.rawValue, name: nil,
-                    section: item.section, exactHeight: item.exactHeight, playlistLimit: item.playlist != nil))
+                    section: item.section, exactHeight: item.exactHeight, playlistLimit: item.playlist != nil),
+                    workspaceID: item.workspaceID)
                 continue
             }
             manager.isRestoredRun = item.resumedFromSaved
@@ -533,7 +636,8 @@ final class DownloadQueue: ObservableObject {
                           videoFormat: item.videoFormat,
                           audioFormat: item.audioFormat,
                           expectedBytes: item.expectedBytes,
-                          section: item.section, exactHeight: item.exactHeight == true, playlistLimit: item.playlist != nil)
+                          section: item.section, exactHeight: item.exactHeight == true, playlistLimit: item.playlist != nil,
+                          workspaceID: item.workspaceID)
         }
     }
 
@@ -574,6 +678,10 @@ final class DownloadQueue: ObservableObject {
         var failed = false
         var note = ""
         switch phase {
+        case .running, .paused:
+            // The main view observes the queue, not each of its additional managers.
+            objectWillChange.send()
+            return
         case .awaitingFolder:
             save()
             objectWillChange.send()
@@ -866,6 +974,54 @@ private struct QueueAdder: View {
     }
 }
 
+/// Card positions use the same coordinates as the pointer, even while the list scrolls.
+private struct WaitingFrames: PreferenceKey {
+    static let defaultValue: [UUID: CGRect] = [:]
+    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
+    }
+}
+
+/// Keep a long queue scrolling while the pointer is held near a visible edge.
+private struct QueueAutoscroll: NSViewRepresentable {
+    let point: CGPoint?
+    let origin: CGPoint
+    func makeNSView(context: Context) -> NSView { NSView() }
+    func updateNSView(_ view: NSView, context: Context) {
+        context.coordinator.update(view: view, y: point.map { $0.y - origin.y })
+    }
+    func makeCoordinator() -> Driver { Driver() }
+    final class Driver {
+        private var timer: Timer?
+        private var delta: CGFloat = 0
+        func update(view: NSView, y: CGFloat?) {
+            guard let y, let scroll = view.enclosingScrollView else { stop(); return }
+            let clip = scroll.contentView
+            let local = y - clip.bounds.minY
+            let height = clip.bounds.height
+            delta = local < 28 ? -6 : (local > height - 28 ? 6 : 0)
+            guard delta != 0, local >= -12, local <= height + 12 else { stop(); return }
+            guard timer == nil else { return }
+            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self, weak scroll] timer in
+                guard let self, let scroll else { timer.invalidate(); return }
+                let clip = scroll.contentView
+                let bounds = clip.constrainBoundsRect(clip.bounds.offsetBy(dx: 0, dy: self.delta))
+                clip.scroll(to: bounds.origin)
+                scroll.reflectScrolledClipView(clip)
+            }
+            self.timer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
+        private func stop() { timer?.invalidate(); timer = nil }
+        deinit { timer?.invalidate() }
+    }
+}
+
+private struct WaitingDrag {
+    let source: UUID
+    var pointer: CGPoint
+}
+
 struct QueueView: View {
     @ObservedObject var manager: DownloadManager
     var onClose: () -> Void
@@ -873,6 +1029,27 @@ struct QueueView: View {
     @ObservedObject private var queue = DownloadQueue.shared
     @ObservedObject private var languageSettings = LanguageSettings.shared
     @State private var missingFile: UUID?
+    @State private var waitingFrames: [UUID: CGRect] = [:]
+    @GestureState private var drag: WaitingDrag?
+
+    private func insertion(at point: CGPoint) -> (id: UUID, after: Bool)? {
+        guard let (id, frame) = waitingFrames.first(where: { $0.value.insetBy(dx: 0, dy: -5).contains(point) })
+        else { return nil }
+        return (id, point.y >= frame.midY)
+    }
+
+    private func reorder(_ source: UUID) -> some Gesture {
+        DragGesture(minimumDistance: 5, coordinateSpace: .global)
+            .updating($drag) { value, state, _ in
+                state = WaitingDrag(source: source, pointer: value.location)
+            }
+            .onEnded { value in
+                guard let drop = insertion(at: value.location) else { return }
+                withAnimation(.easeOut(duration: 0.16)) {
+                    queue.moveWaiting(source, relativeTo: drop.id, after: drop.after)
+                }
+            }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -901,9 +1078,9 @@ struct QueueView: View {
                         if queue.busyCount > 0 || !queue.items.isEmpty {
                             ThinLine().padding(.top, 6)
                         }
-                        HStack {
+                        HStack(spacing: 8) {
                             Text(tr("Недавно завершённые")).font(.subheadline.weight(.semibold))
-                            Spacer()
+                            Spacer(minLength: 8)
                             // A real button with a body to hit (a bare caption was only clickable on its letters).
                             Button { queue.clearFinished() } label: { Text(tr("Очистить")).lineLimit(1).fixedSize() }
                                 .buttonStyle(SoftPillStyle(compact: true))
@@ -914,8 +1091,13 @@ struct QueueView: View {
                 }
                 .padding(EdgeInsets(top: 14, leading: 24, bottom: 8, trailing: 24))
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .background(GeometryReader { proxy in
+                    QueueAutoscroll(point: drag?.pointer, origin: proxy.frame(in: .global).origin)
+                        .allowsHitTesting(false)
+                })
             }
             .frame(maxHeight: .infinity, alignment: .top)
+            .onPreferenceChange(WaitingFrames.self) { waitingFrames = $0 }
             ThinLine().padding(.horizontal, 24)
             HStack(spacing: 10) {
                 // The managers' own state isn't published through the queue, so look again twice a second.
@@ -937,7 +1119,7 @@ struct QueueView: View {
                         }
                     }
                 }
-                Spacer()
+                Spacer(minLength: 8)
                 Button(tr("Закрыть")) { onClose() }
                     .buttonStyle(PrimaryPillStyle())
                     .keyboardShortcut(.defaultAction)
@@ -949,15 +1131,34 @@ struct QueueView: View {
 
     private func waitingCard(_ item: QueuedDownload) -> some View {
         let preview = queue.previews[item.id]
+        let needed = queue.spaceNeeded[item.id]
         return DownloadCard(title: preview?.title ?? item.title,
                             subtitle: item.title + " – " + item.formatLabel,
                             image: preview?.image,
                             progress: nil,
-                            statusIcon: "clock",
-                            status: tr("Ждёт очереди")) {
+                            statusIcon: needed == nil ? "clock" : "externaldrive.badge.exclamationmark",
+                            status: needed.map(DownloadSpace.message) ?? tr("Ждёт очереди")) {
+            if needed != nil {
+                CardButton(title: tr("Выбрать диск")) { queue.chooseDisk(item.id) }
+                CardButton(title: tr("Повторить")) { queue.retrySpace(item.id) }
+            }
             CardButton(systemImage: "xmark", help: tr("Убрать из очереди")) { queue.remove(item.id) }
         }
         .onAppear { queue.loadThumbnailIfNeeded(item) }
+        .contentShape(RoundedRectangle(cornerRadius: 12))
+        .simultaneousGesture(reorder(item.id))
+        .opacity(drag?.source == item.id ? 0.48 : 1)
+        .background(GeometryReader { proxy in
+            Color.clear.preference(key: WaitingFrames.self,
+                                   value: [item.id: proxy.frame(in: .global)])
+        })
+        .overlay {
+            if let drag, drag.source != item.id, let drop = insertion(at: drag.pointer), drop.id == item.id {
+                Capsule().fill(Color.accentColor).frame(height: 3)
+                    .frame(maxHeight: .infinity, alignment: drop.after ? .bottom : .top)
+                    .offset(y: drop.after ? 5 : -5).allowsHitTesting(false)
+            }
+        }
     }
 
     private func finishedCard(_ item: FinishedDownload) -> some View {

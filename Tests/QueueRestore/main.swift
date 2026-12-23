@@ -58,6 +58,8 @@ RunLoop.main.run(until: Date().addingTimeInterval(0.1))
 check(fm.fileExists(atPath: store.path), "the queue on disk survives the startup delay")
 check(waitFor { manager.isPaused }, "the old queue restores its paused download")
 check(!queue.hasRunningDownloads, "a restored pause permits updating")
+check(queue.onlyPaused && queue.pausedCount == 1 && QuitWarningPanel.warning(for: queue).title == tr("Есть незавершённая загрузка"),
+      "one paused download keeps the singular quit warning")
 try queue.persistQueue()
 let snapshot = try JSONSerialization.jsonObject(with: Data(contentsOf: store)) as? [[String: Any]]
 check(snapshot?.first?["paused"] as? Bool == true, "the updater persists the pause before quitting")
@@ -128,6 +130,81 @@ try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: part.path)
 Cleanup.checkOnLaunch(queue: queue)
 check(waitFor { !fm.fileExists(atPath: part.path) }, "startup stages old files when the queue is idle")
 
+// An active transfer is never a drag target. Only a successful drop mutates queue.json.
+do {
+    let ordering = DownloadQueue()
+    let main = DownloadManager()
+    main.tracksUnfinished = false
+    ordering.attach(main)
+    let jobs = (1...6).map { number in
+        QueuedDownload(url: "https://example.invalid/order-\(number)", destination: folder,
+                       maxHeight: 720, audioOnly: false, stripAudio: false, videoFormat: .mp4, audioFormat: .mp3,
+                       knownTitle: "Fixture", thumbnail: URL(string: "https://example.invalid/fixture.jpg"),
+                       expectedBytes: 12345)
+    }
+    ordering.submit(jobs)
+    let running = ordering.running.map(\.id)
+    check(running == Array(jobs.prefix(3)).map(\.id), "drag fixture has three running jobs")
+    ordering.moveWaiting(jobs[5].id, relativeTo: jobs[3].id, after: false)
+    check(ordering.items.map(\.id) == [jobs[5].id, jobs[3].id, jobs[4].id], "last waiting job can be next")
+    ordering.moveWaiting(jobs[3].id, relativeTo: jobs[4].id, after: true)
+    ordering.moveWaiting(jobs[1].id, relativeTo: jobs[5].id, after: true)
+    ordering.moveWaiting(jobs[4].id, relativeTo: UUID(), after: false)
+    let expected = [jobs[5], jobs[4], jobs[3]]
+    check(ordering.items.map(\.id) == expected.map(\.id) && ordering.running.map(\.id) == running,
+          "downward and stale drops leave every active job in place")
+    let persisted = try JSONSerialization.jsonObject(with: Data(contentsOf: store)) as! [[String: Any]]
+    check(persisted.suffix(3).compactMap { $0["url"] as? String } == expected.map(\.url) &&
+          persisted.last?["expectedBytes"] as? Int == 12345, "saved queue retains new order and size estimates")
+    check(ordering.batchTotal == 6 && ordering.pendingCount == 6, "reorder never changes the job count")
+    ordering.cancelAll()
+    check(waitFor { ordering.pendingCount == 0 }, "drag test cleaned up")
+}
+
+// Restore three occupied slots and nine waiting jobs, then resume only two.
+do {
+    let list: [[String: Any]] = (1...12).map { n in
+        ["url": "https://example.invalid/batch-\(n)", "destination": folder.path,
+         "audioOnly": false, "stripAudio": false, "videoFormat": "mp4", "audioFormat": "mp3",
+         "knownTitle": "Sample", "thumbnail": "https://example.invalid/fixture.jpg", "paused": n <= 3]
+    }
+    try JSONSerialization.data(withJSONObject: list).write(to: store)
+    let group = DownloadQueue()
+    let owner = DownloadManager()
+    owner.tracksUnfinished = false
+    group.attach(owner)
+    check(waitFor { group.busyCount == 3 && group.items.count == 9 }, "three paused jobs still occupy the three slots")
+    check(group.onlyPaused && !group.hasRunningDownloads, "waiting jobs do not turn a paused queue into a running one")
+    check(group.downloadingCount == 0 && group.pausedCount == 3 && group.badgeLabel == "12",
+          "paused jobs stay in the badge without counting as active downloads")
+    let language = LanguageSettings.shared.language
+    LanguageSettings.shared.language = .ru
+    check(group.batchStatus == "На паузе: 3 · в очереди: 9 · готово: 0", "paused batch status")
+    let warning = QuitWarningPanel.warning(for: group)
+    check(warning.title == "Есть незавершённые загрузки" && warning.message == "После запуска загрузки останутся на паузе",
+          "quitting a paused batch with a backlog does not announce a running download")
+    try group.persistQueue()
+    let persisted = try JSONSerialization.jsonObject(with: Data(contentsOf: store)) as! [[String: Any]]
+    check(persisted.count == 12 && persisted.filter { $0["paused"] as? Bool == true }.count == 3,
+          "showing the paused status preserves all three pauses and all nine waiting jobs")
+    for slot in group.managers.suffix(2) { slot.resume() }
+    check(!group.onlyPaused && group.hasRunningDownloads && group.busyCount == 3,
+          "resuming secondary managers changes the status without freeing slots")
+    check(group.batchStatus == "Загрузок идёт: 2 · на паузе: 1 · в очереди: 9 · готово: 0",
+          "a mixed batch shows the actual transfer and pause counts")
+    check(QuitWarningPanel.warning(for: group).title == "Идёт скачивание", "a mixed batch still warns about active transfers")
+    for language in AppLanguage.allCases where language != .ru {
+        LanguageSettings.shared.language = language
+        check(!group.batchStatus.contains("паузе") && group.batchStatus.contains("2") && group.batchStatus.contains("1"),
+              "mixed batch translated: \(language.rawValue)")
+    }
+    LanguageSettings.shared.language = language
+    group.resumeAll()
+    check(group.downloadingCount == 3 && !group.hasPaused && group.items.count == 9, "resuming all jobs keeps the limit")
+    group.cancelAll()
+    check(waitFor { group.pendingCount == 0 }, "paused queue test cleaned up")
+}
+
 // Stand-in for yt-dlp. It uses no network and lets a playlist finish with one working and one failed item.
 let downloader = AppSupport.folder.appendingPathComponent("test-yt-dlp")
 let fakeDownloader = """
@@ -164,6 +241,8 @@ case "$*" in
         count="$SCORPENA_SUPPORT_DIR/${argument##*/}"
         echo "$*" >> "$count"
         case "$argument" in
+            *fade-audio) printf 'audio' > "$stage/test.wav"; exit $? ;;
+            *fade-muted) write_video "$@"; exit 0 ;;
             *retry) if [ "$(wc -l < "$count")" -gt 1 ]; then write_video "$@"; exit 0; fi ;;
             *disk) echo 'Error writing trailer: No space left on device' >&2 ;;
             *media) cp "$SCORPENA_SUPPORT_DIR/source.mkv" "$stage/clip.mkv"; exit $? ;;
@@ -217,6 +296,23 @@ let playlistQueue = DownloadQueue()
 let playlistManager = DownloadManager()
 playlistManager.tracksUnfinished = false
 playlistQueue.attach(playlistManager)
+// Model a second disk by giving this job a private scratch directory on its destination.
+do {
+    let secondary = folder.appendingPathComponent("External", isDirectory: true)
+    try fm.createDirectory(at: secondary, withIntermediateDirectories: true)
+    let id = UUID()
+    let work = DownloadManager.workDirectory(destination: secondary, workspaceID: id)
+    let storageManager = DownloadManager()
+    storageManager.tracksUnfinished = false
+    storageManager.recordsHistory = false
+    storageManager.start(urlString: "https://example.invalid/recovery-video", destination: secondary,
+                         maxHeight: nil, videoFormat: .mkv, workspaceID: id)
+    check(waitFor { !storageManager.isRunning } && storageManager.phase == .finished,
+          "external staging finishes without the normal partial directory")
+    check(fm.fileExists(atPath: secondary.appendingPathComponent("test.mkv").path) && !fm.fileExists(atPath: work.path),
+          "only the final file remains on the destination disk")
+}
+
 let playlistItems = ["video-one", "video-two"].map { name in
     QueuedDownload(url: "https://example.invalid/" + name, destination: folder, maxHeight: nil,
                    audioOnly: false, stripAudio: false, videoFormat: .mkv, audioFormat: .mp3,
@@ -280,7 +376,7 @@ let recoveryItem = QueuedDownload(url: recoveryLink, destination: invalidFolder,
 playlistQueue.submit(recoveryItem)
 check(waitFor { playlistManager.needsFolder }, "a failed move asks for a folder")
 let payload = Data("video payload".utf8)
-let ready = playlistManager.preparedFile!.url!
+let ready = playlistManager.preparedFile!.url(in: DownloadManager.partialDir)!
 var lostFile = recoveryItem
 lostFile.preparedFile = playlistManager.preparedFile
 check(lostFile.forRetry().preparedFile == nil, "a missing prepared file can be downloaded again")
@@ -372,9 +468,21 @@ for (test, attempts, success) in [("fresh", 2, true), ("updated", 3, true), ("cu
     check(checks == (test == "fresh" ? 0 : 1) && calls.count == attempts, "bounded 403 retries: " + test)
     check(Set(calls).count == 1 && calls[0].contains("*3.41-4.62") && calls[0].contains("height=180"),
           "403 retries preserve section and exact quality: " + test)
+    check(calls.allSatisfy { $0.contains("--downloader-args ffmpeg_o:-af afade=t=in:d=5ms,afade=t=out:st=1205ms:d=5ms") },
+          "video retries keep the audio fades: " + test)
     if test != "cancelled" {
         check(download.phase == (success ? .finished : .failed(DownloadIssue.forbidden(url).text)), "403 result: " + test)
     }
+}
+
+for audioOnly in [true, false] {
+    let name = audioOnly ? "clip-test-fade-audio" : "clip-test-fade-muted"
+    clipManager.start(urlString: "https://example.invalid/" + name, destination: newFolder, maxHeight: nil,
+                      audioOnly: audioOnly, stripAudio: !audioOnly, videoFormat: .mkv, audioFormat: .wav, section: marks)
+    check(waitFor { !clipManager.isRunning } && clipManager.phase == .finished, "clip saved: " + name)
+    let args = try String(contentsOf: AppSupport.folder.appendingPathComponent(name))
+    check(args.contains("ffmpeg_o:-af afade=t=in:d=5ms,afade=t=out:st=995ms:d=5ms") == audioOnly,
+          "fade audio-only clips and skip muted clips: " + name)
 }
 
 // No _internal folder here: the first check completes asynchronously without network.
@@ -410,6 +518,16 @@ if let ffmpeg = ProcessInfo.processInfo.environment["SCORPENA_TEST_FFMPEG"] {
     frames.requestedTimeToleranceBefore = .zero
     frames.requestedTimeToleranceAfter = .zero
     check((try? frames.copyCGImage(at: .zero, actualTime: nil)) != nil, "first frame available at exactly zero")
+    let clipURL = "https://example.invalid/old-clip"
+    history.record(url: clipURL, audioOnly: false, ytDlp: nil, cookieArgs: [],
+                   filePath: newFolder.appendingPathComponent("clip.mp4").path,
+                   settingsKey: "vmp4|720||0.00-0.01", ffmpeg: ffmpeg)
+    check(waitFor { history.items.first(where: { $0.url == clipURL })?.hasFrame == true },
+          "local video cover for a legacy clip, without fetching a URL")
+    let clipEntry = history.items.first { $0.url == clipURL }!
+    check(history.cover(for: clipEntry) != nil, "first-frame JPEG decodes as a cover")
+    history.record(url: clipURL, audioOnly: false, ytDlp: nil, cookieArgs: [], settingsKey: "vmp4|720||")
+    check(history.items.first?.thumbnailFile == nil, "the whole source never inherits a different clip's first frame")
     check(asset.tracks(withMediaType: .audio).count == 1 && abs(asset.duration.seconds - 1) < 0.04, "sound and length preserved")
     func runFFmpeg(_ arguments: [String]) throws -> String {
         let process = Process(), pipe = Pipe()
@@ -422,6 +540,18 @@ if let ffmpeg = ProcessInfo.processInfo.environment["SCORPENA_TEST_FFMPEG"] {
         check(process.terminationStatus == 0, "FFmpeg fixture or inspection succeeded")
         return String(decoding: data, as: UTF8.self)
     }
+    // At 48 kHz each 5 ms ramp spans 240 samples. Constant PCM makes the gain measurable.
+    let raw = AppSupport.folder.appendingPathComponent("level.pcm")
+    let faded = AppSupport.folder.appendingPathComponent("faded.pcm")
+    try Data(repeating: 0x40, count: 48_000 * 2).write(to: raw)
+    _ = try runFFmpeg(["-f", "s16le", "-ar", "48000", "-ac", "1", "-i", raw.path,
+                       "-af", marks.audioFadeFilter!, "-f", "s16le", faded.path])
+    let samples = try Data(contentsOf: faded).withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+    check(samples.count == 48_000 && samples.indices.allSatisfy { i in
+        let expected = 0x4040 * min(i, 48_000 - i, 240) / 240
+        return abs(Int(samples[i]) - expected) <= 1
+    }, "two 5 ms ramps leave every middle sample and the duration intact")
+
     let aac = AppSupport.folder.appendingPathComponent("aac.mp4")
     let shifted = AppSupport.folder.appendingPathComponent("shifted.mkv")
     _ = try runFFmpeg(["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25", "-f", "lavfi", "-i",
@@ -448,6 +578,9 @@ for (test, attempts) in [("retry", 2), ("twice", 2), ("disk", 1), ("whole", 1)] 
     check(waitFor { !clipManager.isRunning }, "clip test completed: " + test)
     let calls = try String(contentsOf: AppSupport.folder.appendingPathComponent(name)).split(separator: "\n")
     check(calls.count == attempts, "bounded FFmpeg retries: " + test)
+    if test == "whole" {
+        check(!calls[0].contains("afade"), "whole downloads have no fade")
+    }
     if attempts == 2 {
         check(calls[0] == calls[1] && calls[1].contains("*1809.00-1810.00"), "the exact request is retried")
     }

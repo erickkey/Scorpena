@@ -15,6 +15,17 @@ final class QuitWarningPanel {
         return queue.busyCount > 0 || !queue.items.isEmpty
     }
 
+    static func warning(for queue: DownloadQueue) -> (title: String, message: String) {
+        if queue.onlyPaused {
+            if queue.pausedCount > 1 {
+                return (tr("Есть незавершённые загрузки"), tr("После запуска загрузки останутся на паузе"))
+            }
+            return (tr("Есть незавершённая загрузка"), tr("Загрузка останется на паузе после запуска"))
+        }
+        return (tr("Идёт скачивание"),
+                tr("Если закрыть программу сейчас, скачивание остановится. Оно продолжится, когда ты откроешь программу снова."))
+    }
+
     func ask(onAnswer: @escaping (_ quit: Bool) -> Void) {
         NSApp.activate(ignoringOtherApps: true)
         window?.close()
@@ -41,12 +52,12 @@ final class QuitWarningPanel {
 private struct QuitWarningView: View {
     let onChoose: (Bool) -> Void
 
+    @ObservedObject private var queue = DownloadQueue.shared
     @ObservedObject private var languageSettings = LanguageSettings.shared
 
     var body: some View {
-        let paused = DownloadQueue.shared.onlyPaused
-        DialogLayout(title: paused ? tr("Есть незавершённая загрузка") : tr("Идёт скачивание"),
-                     message: paused ? tr("Загрузка останется на паузе после запуска") : tr("Если закрыть программу сейчас, скачивание остановится. Оно продолжится, когда ты откроешь программу снова.")) {
+        let warning = QuitWarningPanel.warning(for: queue)
+        DialogLayout(title: warning.title, message: warning.message) {
             DialogButton(title: tr("Всё равно закрыть")) { onChoose(true) }
             DialogButton(title: tr("Остаться"), primary: true) { onChoose(false) }
         }
