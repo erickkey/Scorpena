@@ -14,6 +14,18 @@ check(ContentView.changelogItems(for: "3.2.8") == [updateFixSummary], "3.2.8 sum
 var translatedUpdateFixSummaries = Set<String>()
 
 let summary = "Повышена стабильность работы и исправлены ошибки."
+let highlights40 = [
+    "**Обрезка видео** с компьютера без интернета.",
+    "**Сохранение нескольких фрагментов** за один раз.",
+    "**Извлечение звука** из видео на Mac в MP3, WAV и M4A.",
+    "**Автоматическая проверка звука** при скачивании видео.",
+    "**Новая иконка** Scorpena.",
+    "И ещё множество полезных улучшений.",
+]
+check(ContentView.changelogItems(for: "4.0") == highlights40, "4.0 shows all six highlights in order")
+check(ContentView.changelogFooter(for: "4.0") == summary, "4.0 shows the stability line outside the list")
+check(!ContentView.opensChangelogOnLaunch("4.0"), "4.0 has no second automatic window")
+var localizedHighlights40 = Set<[String]>()
 let highlights = [
     "Масштабирование шкалы времени для точной обрезки видео.",
     "Изменение порядка загрузок перетаскиванием.",
@@ -31,8 +43,50 @@ check(ContentView.changelogItems(for: "3.2.7") == [summary], "manually opened re
 check(ContentView.updateSummaries["3.2.6"] == nil && ContentView.changelogItems(for: "3.2.6") == ContentView.changelog["3.2.6"],
       "previous release notes are unchanged")
 var translatedSummaries = Set<String>()
+let aboutSections = AboutContent.sections
+check(aboutSections.map(\.title) == ["Скачивание", "Обрезка видео", "Управление загрузками", "Программа", "Ограничения"],
+      "About groups downloads, editing, queue and app features before limitations")
+let queueDescription = "**Очередь загрузок.** Одновременно скачиваются до трёх видео. Остальные начинают скачиваться автоматически по мере завершения предыдущих загрузок."
+check(aboutSections.first { $0.title == "Управление загрузками" }?.items.contains(queueDescription) == true
+      && DownloadQueue.maxParallel == 3, "About explains the three simultaneous downloads and automatic handoff")
+let aboutStrings = [AboutContent.introduction] + aboutSections.flatMap { [$0.title] + $0.items }
 for language in AppLanguage.allCases {
     LanguageSettings.shared.language = language
+    let next = LanguageSettings.shared.pickerContinueTitle
+    check(language == .en ? (next == "Continue" && tr("Продолжить") == "Resume") : next == tr("Продолжить"),
+          "\(language.rawValue): first launch and paused downloads use the appropriate actions")
+    if language == .es {
+        check(tr("Скачать вручную") == "Descargar manualmente", "Spanish manual update action")
+    }
+    if language == .hi {
+        let trashLabels = [tr("Извлечь и переместить в Корзину"), tr("В Корзину"),
+                           tr("Программа установлена. Извлечь образ «%@» и убрать файл в Корзину?"),
+                           tr("На этом Mac осталась прежняя версия %@ в папке «%@». Из-за неё иногда открывается старая версия. Убрать её в Корзину?")]
+        check(trashLabels.allSatisfy { $0.contains("ट्रैश") && !$0.contains("Trash") }, "Consistent Hindi Trash labels")
+    }
+    let aboutLocalized = aboutStrings.map(tr)
+    check(zip(aboutStrings, aboutLocalized).allSatisfy { source, result in
+        !result.isEmpty && (language == .ru || result != source)
+        && result.components(separatedBy: "**").count == source.components(separatedBy: "**").count
+    }, "\(language.rawValue): About translation keys and values match")
+    check(aboutSections.flatMap(\.items).allSatisfy { key in
+        let text = plainInfoItem(key)
+        return !text.contains("**") && text == tr(key).replacingOccurrences(of: "**", with: "")
+    }, "\(language.rawValue): About items display plain localized text")
+    if language != .ru && language != .en {
+        check(zip(aboutStrings, aboutLocalized).allSatisfy { Translations.en[$0.0] != $0.1 },
+              "\(language.rawValue): no English fallback in About")
+    }
+    let lines40 = ContentView.changelogItems(for: "4.0").map(tr)
+    check(lines40.count == 6 && lines40.allSatisfy { !$0.isEmpty }
+          && (language == .ru || lines40.allSatisfy { !highlights40.contains($0) })
+          && localizedHighlights40.insert(lines40).inserted, "\(language.rawValue): localized 4.0 highlights")
+    check(lines40.prefix(5).allSatisfy { $0.components(separatedBy: "**").count == 3 }
+          && lines40.last?.contains("**") == false, "\(language.rawValue): original 4.0 translation keys")
+    let displayed40 = ContentView.changelogItems(for: "4.0").map(plainInfoItem)
+    check(displayed40 == lines40.map { $0.replacingOccurrences(of: "**", with: "") }
+          && displayed40.allSatisfy { !$0.contains("**") && !$0.isEmpty },
+          "\(language.rawValue): both 4.0 release notes views use plain translated text")
     let lines = ContentView.changelogItems(for: "3.3").map(tr)
     check(lines.count == 3 && lines.allSatisfy { !$0.isEmpty }
           && (language == .ru || lines.allSatisfy { !highlights.contains($0) })

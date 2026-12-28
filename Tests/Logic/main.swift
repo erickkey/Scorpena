@@ -117,8 +117,58 @@ check(streamSizes.withAudio[1080] == 4_000_000 && streamSizes.withoutAudio[1080]
       "a file with audio already included does not add another audio stream to the estimate")
 check(VideoStreamSelection.formatSelector(height: 1088, exact: true, stripAudio: false)
       == "bv*[height=1088]+ba/bv*[height=1088]", "a manual height has no lower-resolution fallback")
+let vkTracks = DownloadAudio.preferredTracks(url: "https://m.vkvideo.ru/video1_2", clip: true)
+let vkSelector = VideoStreamSelection.formatSelector(height: 1088, exact: true, stripAudio: false, audio: vkTracks)
+check(vkSelector.hasPrefix("bv*[height=1088]+ba[ext=m4a][protocol=https]") &&
+      vkSelector.split(separator: "/").allSatisfy { $0.contains("height=1088") },
+      "VK clips prefer seekable sound and never silently downgrade the video")
+check(DownloadAudio.preferredTracks(url: "https://vkvideo.ru/video1_2", clip: false) == ["ba"] &&
+      DownloadAudio.preferredTracks(url: "https://notvkvideo.ru/video1_2", clip: true) == ["ba"] &&
+      VideoStreamSelection.formatSelector(height: nil, exact: false, stripAudio: true, audio: vkTracks) == "bv*",
+      "whole, unrelated and muted videos keep their original selection")
+let audioList = DownloadAudio(line: #"SCORPENA_AUDIO|v+a|NA|ru|[{"format_id":"b","acodec":"aac","vcodec":"none","protocol":"https","language":"ru"},{"format_id":"c","acodec":"aac","vcodec":"none","language":"en"},{"format_id":"a","acodec":"aac","vcodec":"none"},{"format_id":"d","acodec":"aac","has_drm":true}]"#)
+check(audioList.expectsAudio && audioList.alternate == "ba[format_id=b]", "one different, unencrypted audio track in the same language")
+let silentSource = DownloadAudio(line: #"SCORPENA_AUDIO|v|none|NA|[{"format_id":"v","acodec":"none"}]"#)
+check(!silentSource.expectsAudio && silentSource.alternate == nil, "no retry for a silent source")
+let rtClip = ClipSection(start: 35.01, end: 40.09)
+let rtArgs = rtClip.downloadArguments(url: "https://rutube.ru/video/example", withAudio: true).joined(separator: " ")
+check(rtArgs.contains("*15.01-40.09") && rtArgs.contains("trim=start=20.0:duration=5.08,setpts=PTS-20.0/TB") &&
+      rtArgs.contains("atrim=start=20.0:duration=5.08,asetpts=PTS-20.0/TB,afade") && rtArgs.contains("5075ms"),
+      "Rutube cuts both streams on the same timeline before applying fades")
+check(!rtClip.downloadArguments(url: "https://rutube.ru/video/example", withAudio: false).joined().contains("-af") &&
+      rtClip.downloadArguments(url: "https://example.com/rutube.ru", withAudio: true).contains("*35.01-40.09"),
+      "seek compensation is scoped to the Rutube host and respects mute")
+
+for domain in ["dzen.ru", "www.dailymotion.com", "dai.ly", "youtu.be", "www.youtube.com",
+               "vkvideo.ru", "m.vk.com", "VK.RU"] {
+    let source = "https://" + domain + "/watch"
+    let range = ClipSection(start: 3.41, end: 3.91)
+    let args = range.downloadArguments(url: source, withAudio: true).joined(separator: " ")
+    check(args.contains("*0.00-3.91") && args.contains("trim=start=3.41:duration=0.5,setpts=PTS-STARTPTS") &&
+          args.contains("atrim=start=3.41:duration=0.5,asetpts=PTS-STARTPTS,afade") && args.contains("495ms"),
+          "rebase both tracks of a 500 ms cut on " + domain)
+    let audio = rtClip.downloadArguments(url: source, withAudio: true, audioOnly: true).joined(separator: " ")
+    check(!audio.contains("-vf") && audio.contains("-af atrim") && !audio.contains("*0.00-"),
+          "bounded preroll without a video filter for audio recovery on " + domain)
+}
+
+let vkMuted = rtClip.downloadArguments(url: "https://m.vkvideo.ru/video1_2", withAudio: false)
+check(vkMuted.contains("*25.01-40.09") && vkMuted.joined().contains("-vf trim=start=10.0:duration=5.08") &&
+      !vkMuted.joined().contains("-af"), "muted VK clips keep the same marks without an audio filter")
+check(rtClip.downloadArguments(url: "https://notvkvideo.ru/video1_2", withAudio: true).contains("*35.01-40.09") &&
+      rtClip.downloadArguments(url: "https://vk.ru.example.org/watch", withAudio: true).contains("*35.01-40.09"),
+      "VK segment handling does not affect unrelated hosts")
 
 // --- clips
+for start in [0.0, 0.11, 3.41, 58.79, 3599.90, 7200.17] {
+    check(!ClipSection(start: start, end: start + 0.49).hasMinimumLength &&
+          ClipSection(start: start, end: start + 0.50).hasMinimumLength &&
+          ClipSection(start: start, end: start + 0.51).hasMinimumLength,
+          "half-second boundary at \(start) including minute and hour transitions")
+}
+check(!ClipSection(start: -1, end: 1).hasMinimumLength &&
+      !ClipSection(start: .nan, end: 2).hasMinimumLength &&
+      !ClipSection(start: 0, end: .infinity).hasMinimumLength, "invalid marks cannot pass the clip length check")
 let clip = ClipSection(start: 3, end: 12)
 check(clip.length == 9, "clip length")
 check(clip.fileTag == "0.03-0.12", "clip file tag \(clip.fileTag)")
@@ -501,17 +551,17 @@ func testReportLimit() {
     box.enqueue(.repeatedFailures, downloadCause: otherError.cause, at: later, message: "other error")
     box.enqueue(.repeatedFailures, downloadCause: secondEntry.cause, at: later, message: "other video")
     check(Set(box.pending.values) == ["other error", "other video"], "both another error and another video can be reported immediately")
-    box.enqueue(.crash, downloadCause: nil, at: later, message: "crash")
-    box.confirm(DiagnosticReporter.Kind.crash.rawValue, at: later)
-    box.enqueue(.crash, downloadCause: nil, at: later + 1, message: "too soon")
-    box.enqueue(.crash, downloadCause: nil, at: later + 21 * 3600, message: "new crash")
-    check(box.pending.values.contains("new crash") && !box.pending.values.contains("too soon"), "system diagnostics keep their original cooldown")
+    box.enqueue(.toolBroken, downloadCause: nil, at: later, message: "tool")
+    box.confirm(DiagnosticReporter.Kind.toolBroken.rawValue, at: later)
+    box.enqueue(.toolBroken, downloadCause: nil, at: later + 1, message: "too soon")
+    box.enqueue(.toolBroken, downloadCause: nil, at: later + 21 * 3600, message: "tool again")
+    check(box.pending.values.contains("tool again") && !box.pending.values.contains("too soon"), "non-crash system diagnostics keep their original cooldown")
 }
 testReportLimit()
 check(DownloadManager.siteName("https://fakevimeo.com/1") == "fakevimeo.com", "lookalike domains keep their own name")
 check(DownloadIssue.classify("ERROR: [generic] HTTP Error 429: Too Many Requests", link: "")?.text.contains("подождать") == true, "429 asks to wait")
 check(DownloadIssue.classify("[generic] URL could be a direct video link\\nERROR: Postprocessing: No space left on device", link: "")?.text.contains("места на диске") == true, "a disk error takes precedence over media detection")
-check(DownloadIssue.classify("ERROR: timed out\\nERROR: Private video", link: "")?.text == "Это закрытое видео.", "the last failure supplies the reason")
+check(DownloadIssue.classify("ERROR: timed out\\nERROR: Private video", link: "")?.text == "Доступ к этому видео ограничен.", "the last failure supplies the reason")
 check(DownloadIssue.classify("ERROR: The uploader has not made this video available in your country", link: "")?.text.contains("VPN") == true, "general VPN advice when no list is known")
 check(DownloadIssue.liveIssue(in: "SCORPENA_LIVE|is_upcoming|1999999999", failed: false)?.date?.timeIntervalSince1970 == 1999999999, "start time comes from the site")
 check(DownloadIssue.liveIssue(in: "SCORPENA_LIVE|is_upcoming|NA", failed: false)?.date == nil && DownloadIssue.liveIssue(in: "SCORPENA_LIVE|is_upcoming|NA", failed: false) != nil, "upcoming stream without a timestamp")

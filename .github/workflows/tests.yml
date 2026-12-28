@@ -1,10 +1,14 @@
 name: Tests
 
-# On every push and pull request: the program is compiled and all the checks of Scripts/test.sh run
-# (logic, translations, history safety, caches). Nothing is published from here.
+# Publishing only the update manifest does not change the build. A mixed
+# change (e.g. version.json and a Swift source) still runs the entire suite.
 on:
   push:
+    paths-ignore:
+      - 'version.json'
   pull_request:
+    paths-ignore:
+      - 'version.json'
 
 jobs:
   tests:

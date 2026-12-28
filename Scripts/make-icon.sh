@@ -1,14 +1,14 @@
 #!/bin/sh
-# Regenerates the app icon from Scripts/icon-source.png.
-# Run after replacing icon-source.png with a new square PNG.
+# The square master includes the transparent Dock margins. Export it once
+# per size and use the same mark for downloads without a cover.
 
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$HERE/icon-source.png"
 SET="$HERE/../Scorpena/Assets.xcassets/AppIcon.appiconset"
-MASTER="$(mktemp -t iconmaster).png"
-
-swift "$HERE/make-icon.swift" "$SRC" "$MASTER"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+swift "$HERE/make-icon.swift" "$SRC" "$WORK"
 
 for pair in \
     16:icon_16x16.png     32:icon_16x16@2x.png \
@@ -19,8 +19,12 @@ for pair in \
 do
     size="${pair%%:*}"
     name="${pair##*:}"
-    sips -s format png -z "$size" "$size" "$MASTER" --out "$SET/$name" >/dev/null
+    if [ ! -f "$WORK/$size.png" ]; then
+        sips -s format png -z "$size" "$size" "$WORK/AppIcon.png" --out "$WORK/$size.png" >/dev/null
+    fi
+    cp "$WORK/$size.png" "$WORK/$name"
 done
 
-rm -f "$MASTER"
+cp "$WORK"/icon_*.png "$SET/"
+cp "$WORK"/CardPlaceholder.png "$WORK"/HistoryPlaceholder.png "$HERE/../Scorpena/"
 echo "icon regenerated in $SET"

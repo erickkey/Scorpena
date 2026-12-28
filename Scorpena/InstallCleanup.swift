@@ -57,12 +57,19 @@ enum InstallCleanup {
         return nil
     }
 
+    static var imageDialogWidth: CGFloat {
+        switch LanguageSettings.shared.language {
+        case .en, .es: return 440
+        case .ru, .hi, .zh: return 500
+        }
+    }
+
     private static func askAboutImage(_ image: InstallImage, then next: @escaping () -> Void) {
         let name = (image.imagePath as NSString).lastPathComponent
         CleanupDialog.shared.ask(
             title: tr("Образ установки больше не нужен"),
             message: trf("Программа установлена. Извлечь образ «%@» и убрать файл в Корзину?", name),
-            keep: tr("Оставить"), accept: tr("Извлечь и переместить в Корзину")
+            keep: tr("Оставить"), accept: tr("Извлечь и переместить в Корзину"), width: imageDialogWidth
         ) { accepted in
             guard accepted else {
                 dismissed.insert(image.imagePath)
@@ -181,7 +188,8 @@ final class CleanupDialog {
     private var closeObserver: NSObjectProtocol?
     private var answered = false
 
-    func ask(title: String, message: String, keep: String, accept: String, onAnswer: @escaping (Bool) -> Void) {
+    func ask(title: String, message: String, keep: String, accept: String, width: CGFloat = 440,
+             onAnswer: @escaping (Bool) -> Void) {
         window?.close()
         answered = false
 
@@ -192,7 +200,8 @@ final class CleanupDialog {
             onAnswer(accepted)
         }
 
-        let win = makeDialogWindow(CleanupDialogView(title: title, message: message, keep: keep, accept: accept, onChoose: finish))
+        let win = makeDialogWindow(CleanupDialogView(title: title, message: message, keep: keep, accept: accept,
+                                                     width: width, onChoose: finish))
         win.makeKeyAndOrderFront(nil)
         window = win
 
@@ -208,12 +217,13 @@ private struct CleanupDialogView: View {
     let message: String
     let keep: String
     let accept: String
+    let width: CGFloat
     let onChoose: (Bool) -> Void
 
     @ObservedObject private var languageSettings = LanguageSettings.shared
 
     var body: some View {
-        DialogLayout(title: title, message: message) {
+        DialogLayout(title: title, message: message, width: width) {
             DialogButton(title: keep) { onChoose(false) }
             DialogButton(title: accept, primary: true) { onChoose(true) }
         }

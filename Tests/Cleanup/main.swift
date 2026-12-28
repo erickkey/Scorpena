@@ -90,3 +90,38 @@ let fresh = scan(reminder: false)
 check(fresh.defaultSelection.isEmpty, "no optional category is selected when there are no unfinished files")
 fresh.clean([.history, .previews], queue: queue)
 check(DownloadHistory.shared.items.isEmpty && !exists(newPreview) && !exists(reopened) && exists(finished), "manual selections clear remaining history and previews while keeping the video")
+
+// Only an abandoned transfer that we created may be discarded, even when
+// the destination contains another equally plausible Scorpena filename.
+do {
+    let dir = AppSupport.folder.appendingPathComponent("external")
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    func newCopy() throws -> FileDelivery.Transfer {
+        let copy = try FileDelivery.Transfer(in: dir)
+        try copy.output.write(contentsOf: Data("incomplete".utf8))
+        try copy.output.close()
+        return copy
+    }
+    let unrelated = try seedFile(dir, ".Scorpena-\(UUID()).part", 3, date: old)
+    let active = try newCopy()
+    let orphan = try newCopy()
+    let replaced = try newCopy()
+    let symlink = try newCopy()
+    let published = try newCopy()
+    let saved = dir.appendingPathComponent("finished.mp4")
+    try fm.moveItem(at: published.file, to: saved)
+    try fm.removeItem(at: symlink.file)
+    try fm.createSymbolicLink(at: symlink.file, withDestinationURL: saved)
+    try fm.moveItem(at: replaced.file, to: dir.appendingPathComponent("moved"))
+    try Data("unrelated".utf8).write(to: replaced.file)
+    FileDelivery.recoverTransfers()
+    check(exists(active.file) && exists(orphan.file), "running transfers are protected from cleanup")
+    for transfer in [orphan, replaced, symlink, published] { transfer.release() }
+    FileDelivery.recoverTransfers()
+    check(!exists(orphan.file) && exists(active.file), "remove just the abandoned copy")
+    check(exists(unrelated) && exists(replaced.file), "no filename-only cleanup or deletion of replacement files")
+    check(exists(saved) && exists(symlink.file), "a published file and symbolic links are untouched")
+    active.finish()
+    FileDelivery.recoverTransfers()
+    check(!exists(active.file) && exists(finished) && exists(saved), "normal cancellation and repeated recovery are safe")
+}

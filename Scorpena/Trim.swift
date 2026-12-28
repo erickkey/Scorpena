@@ -4,6 +4,7 @@ import AVFoundation
 import AVKit
 import Combine
 import QuartzCore
+import UniformTypeIdentifiers
 
 /// A public, directly seekable format the system player can try without browser credentials.
 struct ProgressivePreview {
@@ -128,6 +129,9 @@ final class TrimPanel {
             let digits: [UInt16: Int] = [29: 0, 18: 1, 19: 2, 20: 3, 21: 4, 23: 5, 22: 6, 26: 7, 28: 8, 25: 9,
                                          82: 0, 83: 1, 84: 2, 85: 3, 86: 4, 87: 5, 88: 6, 89: 7, 91: 8, 92: 9]    // the keypad too
             switch event.keyCode {
+            case 51, 117:
+                guard !model.pinned.isEmpty else { return event }
+                model.removeActiveClip()
             case 49: model.togglePlay()                                   // Space
             case 123: model.nudge(by: shift ? -1 : -5)                    // ←
             case 124: model.nudge(by: shift ? 1 : 5)                      // →
@@ -275,10 +279,17 @@ final class TrimModel: ObservableObject {
     // editor belongs to the cache until it finishes or the same link is reopened.
     private static var finishing: [String: LoadJob] = [:]
 
+    // A replacement may be converting while the previous file is still playing.
+    // The worker retains its job through cancellation and cleanup, the player
+    // retains it afterwards. A weak registry cannot keep a closed editor alive.
+    private static let localCopies = NSHashTable<CopyJob>.weakObjects()
+    private var playingLocalCopy: CopyJob?
+
     static var protectedPreviewDirectories: Set<String> {
         let openDirectory = TrimPanel.shared.openPreviewFile?.deletingLastPathComponent()
         let active = [prefetched?.copy?.directory, editingJob?.copy?.directory, openDirectory]
-        return Set((active + finishing.values.map { $0.copy?.directory })
+        let local = localCopies.allObjects.map { Optional($0.directory) }
+        return Set((active + local + finishing.values.map { $0.copy?.directory })
             .compactMap { $0?.resolvingSymlinksInPath().path })
     }
 
@@ -307,6 +318,10 @@ final class TrimModel: ObservableObject {
         loadLocalCopy(for: job)
     }
 
+    @Published private(set) var localVideo: LocalVideo?
+    @Published private(set) var localWithoutAudio = false
+    @Published private var localPreview: CopyJob?
+    var checkingLocalFile: Bool { localPreview != nil }
     private var playingTempDir: URL?
     private var editingKey = ""
     private var loadedKey = ""
@@ -331,6 +346,11 @@ final class TrimModel: ObservableObject {
     }
 
     init() {
+        // A user may type marks before the player or the duration is ready.
+        manager.$probedDuration.sink { [weak self] value in
+            guard let self, self.duration == 0, self.localVideo == nil, let value else { return }
+            self.limitEnd(to: value)
+        }.store(in: &cancellables)
         // Invalidate the previous selection synchronously. Debounce only network work.
         LinkField.clip.$text
             .map(DownloadLink.key)
@@ -346,23 +366,44 @@ final class TrimModel: ObservableObject {
             .store(in: &cancellables)
     }
 
-    var link: String { LinkField.clip.text.trimmingCharacters(in: .whitespacesAndNewlines) }
-    var linkIsUsable: Bool { ContentView.isCheckable(link) }
+    var link: String { localVideo?.key ?? LinkField.clip.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var linkIsUsable: Bool { localVideo != nil ? previewReady : ContentView.isCheckable(link) }
     var section: ClipSection {
         ClipSection(start: Double(ClipSection.hundredths(start)) / 100, end: Double(ClipSection.hundredths(end)) / 100)
-    }
-    private var hasMinimumLength: Bool {
-        ClipSection.hundredths(end) - ClipSection.hundredths(start) >= ClipSection.hundredths(minimumGap)
     }
     /// The length of the video: from the viewing copy when it is ready, from the quality check before that
     /// (0 = not known yet).
     var total: Double { duration > 0 ? duration : (manager.probedDuration ?? 0) }
-    /// A part can be downloaded as soon as the link is usable and the times make sense — the preview
-    /// does not have to be ready (the times may be typed in at once).
+    enum MarkProblem {
+        case start, end, inverted, tooShort
+    }
+
+    var markProblem: MarkProblem? {
+        guard !addingClip, linkIsUsable else { return nil }
+        guard ClipSection.parse(startText) != nil, start >= 0 else { return .start }
+        guard ClipSection.parse(endText) != nil else { return .end }
+        if total > 0, start >= total { return .start }
+        if end <= start { return .inverted }
+        if !section.hasMinimumLength { return .tooShort }
+        return nil
+    }
+
+    var markHint: String? {
+        guard let problem = markProblem else { return nil }
+        switch problem {
+        case .start: return tr("Проверь время начала фрагмента")
+        case .end: return tr("Проверь время конца фрагмента")
+        case .inverted, .tooShort:
+            guard previewReady || typedByUser else { return nil }
+            if total > 0, !ClipSection(start: start, end: total).hasMinimumLength {
+                return tr("Проверь время начала фрагмента") + " ≤ " + ClipSection.mark(max(0, total - minimumGap))
+            }
+            return tr("Проверь время конца фрагмента") + " ≥ " + ClipSection.mark(start + minimumGap)
+        }
+    }
+
     var sectionIsValid: Bool {
-        linkIsUsable && editingKey == DownloadLink.key(link) &&
-            ClipSection.parse(startText) != nil && ClipSection.parse(endText) != nil &&
-            hasMinimumLength && start >= 0 && (total <= 0 || end <= total + 0.05)
+        !addingClip && linkIsUsable && editingKey == DownloadLink.key(link) && markProblem == nil
     }
     /// Playing and the marks on the timeline need the viewing copy.
     var previewReady: Bool { phase == .ready }
@@ -372,25 +413,36 @@ final class TrimModel: ObservableObject {
 
     /// Use the original video, even if the exported file has since been deleted.
     func openFromHistory(_ item: HistoryItem) {
+        if let source = item.localVideo {
+            openLocal(source.file, at: source.isCurrent ? item.trimPosition : nil)
+            return
+        }
         guard !item.isPlaylist, ContentView.isCheckable(item.url) else { return }
+        cancelLocalOpen()
         LinkField.clip.text = item.url
+        resetSelection(at: item.trimPosition)
+        if previewReady && !refreshing {
+            seekToHistoryPosition()
+        } else {
+            load()
+        }
+    }
+
+    private func resetSelection(at position: Double) {
         // Two entries can be different cuts of the same video. Keep its player
         // or in-flight preview, but discard the previous loop and marks.
         player?.pause()
         clipPlayback = .inactive
         job?.resumePosition = nil
+        queuedNote = nil
+        duplicateNote = false
         clearMarkHistory()
         typedByUser = false
         start = 0
         end = duration
         startText = ClipSection.mark(start)
         endText = ClipSection.mark(end)
-        pendingHistoryPosition = item.trimPosition
-        if previewReady && !refreshing {
-            seekToHistoryPosition()
-        } else {
-            load()
-        }
+        pendingHistoryPosition = position
     }
 
     private func seekToHistoryPosition() {
@@ -399,12 +451,124 @@ final class TrimModel: ObservableObject {
         seek(to: time >= 0 && time < duration ? time : 0)
     }
 
+    private var pendingDrop: UUID?
+
+    private func cancelLocalOpen() {
+        pendingDrop = nil
+        localPreview?.cancel()
+        localPreview = nil
+    }
+
+    private func localOpenFailed(_ message: String) {
+        if link.isEmpty {
+            phase = .failed(message, diskAccess: false)
+        } else {
+            // Report the rejected file without discarding the active edit or its undo stack.
+            showNote(message, error: true)
+        }
+    }
+
+    func acceptDrop(_ providers: [NSItemProvider]) -> Bool {
+        let type = UTType.fileURL.identifier
+        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(type) }) else { return false }
+        cancelLocalOpen()
+        let request = UUID()
+        pendingDrop = request
+        provider.loadDataRepresentation(forTypeIdentifier: type) { [weak self] data, _ in
+            let url = data.flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+            DispatchQueue.main.async {
+                guard let self, self.pendingDrop == request else { return }
+                self.pendingDrop = nil
+                guard let url, url.isFileURL else {
+                    self.localOpenFailed(tr("Не получилось открыть ролик для просмотра."))
+                    return
+                }
+                self.openLocal(url)
+            }
+        }
+        return true
+    }
+
+    func clearLocal() {
+        reset()
+        editingKey = ""
+        manager.resetProbe()
+    }
+
+    /// Keep the original read-only. Only a format AVPlayer cannot show gets a
+    /// temporary, cancellable viewing copy in the app's own directory.
+    func openLocal(_ url: URL, at position: Double? = nil) {
+        cancelLocalOpen()
+        guard let source = LocalVideo(url) else {
+            localOpenFailed(FileManager.default.fileExists(atPath: url.path)
+                ? tr("Не получилось открыть ролик для просмотра.") : tr("Файл не найден"))
+            return
+        }
+        if source == localVideo, previewReady {
+            queuedNote = nil
+            // A repeated drop keeps the edit. Choosing a history row starts a new one.
+            if let position {
+                resetSelection(at: position)
+                seekToHistoryPosition()
+            }
+            return
+        }
+        // Open a candidate independently. Only a playable replacement may clear the editor.
+        if link.isEmpty { phase = .preparing(nil) }
+        let copy = CopyJob()
+        Self.localCopies.add(copy)
+        localPreview = copy
+        let tool = manager.ffmpegPath
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let asset = AVURLAsset(url: source.file)
+            let native = asset.isPlayable && !asset.tracks(withMediaType: .video).isEmpty
+            var preview: URL? = native ? source.file : nil
+            if !native, !copy.cancelled, let tool,
+               (try? FileManager.default.createDirectory(at: copy.directory, withIntermediateDirectories: true)) != nil {
+                preview = Self.makePlayable(file: source.file, ffmpeg: tool, job: copy, local: true)
+            }
+            let candidate = preview.map { AVURLAsset(url: $0) }
+            let seconds = candidate?.duration.seconds ?? 0
+            let playable = candidate?.tracks(withMediaType: .video).isEmpty == false
+            let noAudio = playable && candidate?.tracks(withMediaType: .audio).isEmpty == true &&
+                !copy.cancelled && DownloadManager.confirmNoLocalAudio(source.file, ffmpeg: tool)
+            DispatchQueue.main.async {
+                var keepCopy = false
+                defer { if !native && !keepCopy { try? FileManager.default.removeItem(at: copy.directory) } }
+                guard let self, self.localPreview === copy, !copy.cancelled else { return }
+                self.localPreview = nil
+                guard let candidate, playable, seconds.isFinite, seconds > 0, source.isCurrent else {
+                    self.localOpenFailed(tr("Не получилось открыть ролик для просмотра."))
+                    return
+                }
+                LinkField.clip.text = ""
+                self.clearLocal()
+                self.localVideo = source
+                self.localWithoutAudio = noAudio
+                self.editingKey = source.key
+                self.loadedKey = source.key
+                self.pendingHistoryPosition = position
+                self.title = source.name
+                self.show(player: AVPlayer(playerItem: AVPlayerItem(asset: candidate)), duration: seconds)
+                if !native {
+                    self.playingLocalCopy = copy
+                    self.playingTempDir = copy.directory
+                    keepCopy = true
+                }
+            }
+        }
+    }
+
     func linkChanged() {
+        guard localVideo == nil else { return }
         guard linkIsUsable else { manager.resetProbe(); return }
         if loadedKey != editingKey { load() }
     }
 
     private func reset() {
+        cancelLocalOpen()
+        localWithoutAudio = false
+        localVideo = nil
         cancelLoad()
         removePlayer()
         loadedKey = ""
@@ -431,7 +595,7 @@ final class TrimModel: ObservableObject {
 
     /// Shows the first seekable preview available. The final clip still uses the chosen quality.
     func load() {
-        guard linkIsUsable else { return }
+        guard localVideo == nil, linkIsUsable else { return }
         if loadedKey == editingKey {
             switch phase {
             case .preparing, .ready: return
@@ -743,12 +907,14 @@ final class TrimModel: ObservableObject {
     }
 
     /// The viewing copy plays in the system player; if the site gave something else, it is converted.
-    private static func makePlayable(file: URL, ffmpeg: String, job: CopyJob) -> URL? {
-        if AVURLAsset(url: file).isPlayable { return file }
-        let out = file.deletingLastPathComponent().appendingPathComponent("preview-play.mp4")
+    private static func makePlayable(file: URL, ffmpeg: String, job: CopyJob, local: Bool = false) -> URL? {
+        if !local && AVURLAsset(url: file).isPlayable { return file }
+        let out = job.directory.appendingPathComponent("preview-play.mp4")
         let p = Process()
         p.executableURL = URL(fileURLWithPath: ffmpeg)
-        p.arguments = ["-y", "-i", file.path, "-vf", "scale=-2:360", "-c:v", "libx264", "-preset", "veryfast",
+        p.arguments = ["-y", "-nostdin", "-protocol_whitelist", "file", "-i", file.path, "-map", "0:V:0",
+                       "-map", local ? DownloadManager.previewAudioMap(for: file, ffmpeg: ffmpeg) : "0:a:0?",
+                       "-vf", "scale=-2:360", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
                        "-crf", "30", "-c:a", "aac", "-movflags", "+faststart", out.path]
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
@@ -761,9 +927,9 @@ final class TrimModel: ObservableObject {
     private func show(player: AVPlayer, duration seconds: Double) {
         refreshing = false
         duration = seconds.isFinite && seconds > 0 ? seconds : 0
-        if typedByUser, hasMinimumLength {
-            // The times were typed in while the preview was being prepared: they stay.
-            start = min(start, max(0, duration - minimumGap))
+        if !pinned.isEmpty || (typedByUser && end > start) {
+            // A short typed selection must not silently become the whole video
+            // when the preview finishes loading.
             end = min(end, duration)
         } else {
             start = 0
@@ -848,6 +1014,7 @@ final class TrimModel: ObservableObject {
         clipPlayback = .inactive
         if let playingTempDir { try? FileManager.default.removeItem(at: playingTempDir) }
         playingTempDir = nil
+        playingLocalCopy = nil
     }
 
     func shutdown() {
@@ -872,7 +1039,10 @@ final class TrimModel: ObservableObject {
             player.pause()
             return
         }
-        if clipPlayback == .paused {
+        if !pinned.isEmpty, sectionIsValid, clipPlayback == .inactive {
+            clipPlayback = .playing
+            if current < start || current >= end { seek(to: start) }
+        } else if clipPlayback == .paused {
             clipPlayback = .playing
             if current < start || current >= end { seek(to: start) }
         } else if current >= duration - 0.05 {
@@ -907,7 +1077,13 @@ final class TrimModel: ObservableObject {
     }
 
     func clickTimeline(at time: Double) {
-        if time <= start, sectionIsValid {
+        if addingClip {
+            seek(to: time)
+            markStartHere()
+        } else if (time < start || time > end),
+                  let index = pinned.firstIndex(where: { $0.start <= time && time <= $0.end }) {
+            selectClip(numberForPinned(index))
+        } else if time <= start, sectionIsValid {
             playClipFromStart()
         } else {
             seek(to: time)
@@ -917,30 +1093,134 @@ final class TrimModel: ObservableObject {
     // MARK: Marking
 
     /// The two marks never cross: the start stays at least this far before the end.
-    private let minimumGap = 0.2
+    private let minimumGap = ClipSection.minimumLength
 
     // Keep the original precision of both marks. A single action can move either or both.
     private enum MarkEdit { case startField, endField, startHandle, endHandle, setHere }
-    private var markEdit: (kind: MarkEdit, before: ClipSection)?
-    private var markHistory: [ClipSection] = []
+    // A clip has a stable place in the export order, regardless of which
+    // pair of handles is currently being edited. A blank + is never exported.
+    @Published private(set) var pinned: [ClipSection] = []
+    @Published private(set) var activeIndex = 0
+    @Published private(set) var addingClip = false
+
+    struct Marks {
+        let pinned: [ClipSection]
+        let index: Int
+        let adding: Bool
+        let selection: ClipSection
+    }
+    private var marks: Marks {
+        Marks(pinned: pinned, index: activeIndex, adding: addingClip, selection: ClipSection(start: start, end: end))
+    }
+    var selectedSections: [ClipSection] {
+        var sections = pinned
+        if !addingClip { sections.insert(section, at: min(activeIndex, sections.count)) }
+        return sections
+    }
+    /// Compare the same rounded times the queue will receive. Overlap is valid.
+    var matchingClips: (first: Int, second: Int)? {
+        guard !pinned.isEmpty else { return nil }
+        var seen: [ClipSection: Int] = [:]
+        for (index, clip) in selectedSections.enumerated() {
+            if let previous = seen[clip] { return (previous + 1, index + 1) }
+            seen[clip] = index
+        }
+        return nil
+    }
+
+    var canExport: Bool {
+        guard !checkingLocalFile, linkIsUsable, editingKey == DownloadLink.key(link),
+              addingClip || sectionIsValid, matchingClips == nil else { return false }
+        let sections = selectedSections
+        return !sections.isEmpty && sections.allSatisfy { $0.hasMinimumLength && (total == 0 || $0.end <= total + 0.05) }
+    }
+
+    var canAddClip: Bool {
+        // The untouched range covers the whole video. It is not a first cut.
+        previewReady && !addingClip && canExport &&
+            (section.start > 0 || ClipSection.hundredths(end) < ClipSection.hundredths(duration))
+    }
+    func numberForPinned(_ index: Int) -> Int { index >= activeIndex && !addingClip ? index + 1 : index }
+
+    private var markEdit: (kind: MarkEdit, before: Marks)?
+    private var markHistory: [Marks] = []
+
+    private func pauseForEdit() {
+        player?.pause()
+        clipPlayback = .inactive
+        queuedNote = nil
+    }
+
+    private func displaySelection(_ selected: ClipSection) {
+        pauseForEdit()
+        start = selected.start
+        end = selected.end
+        startText = ClipSection.mark(start)
+        endText = ClipSection.mark(end)
+        typedByUser = true
+        seek(to: start)
+    }
+
+    func addClip() {
+        guard canAddClip else { return }
+        finishMarkEdit()
+        markHistory.append(marks)
+        pinned = selectedSections
+        activeIndex = pinned.count
+        addingClip = true
+        let at = end + minimumGap <= duration ? end : 0
+        displaySelection(ClipSection(start: at, end: at))
+    }
+
+    func selectClip(_ index: Int) {
+        guard addingClip || index != activeIndex else { return }
+        finishMarkEdit()
+        var clips = selectedSections
+        guard clips.indices.contains(index) else { return }
+        // Matching clips block saving, never the navigation needed to edit them.
+        if !addingClip && !sectionIsValid { return }
+        let selected = clips.remove(at: index)
+        pinned = clips
+        activeIndex = index
+        addingClip = false
+        displaySelection(selected)
+    }
+
+    func removeActiveClip() {
+        guard !pinned.isEmpty else { return }
+        finishMarkEdit()
+        markHistory.append(marks)
+        activeIndex = min(activeIndex, pinned.count - 1)
+        addingClip = false
+        let selected = pinned.remove(at: activeIndex)
+        displaySelection(selected)
+    }
 
     private func clearMarkHistory() {
         markEdit = nil
         markHistory.removeAll()
+        activeIndex = 0
+        addingClip = false
+        pinned.removeAll()
     }
 
     private func beginMarkEdit(_ kind: MarkEdit) {
         guard markEdit?.kind != kind else { return }
         finishMarkEdit()
-        markEdit = (kind, ClipSection(start: start, end: end))
+        queuedNote = nil
+        markEdit = (kind, marks)
+        if addingClip {
+            addingClip = false
+            if kind == .startField || kind == .startHandle { end = duration; endText = ClipSection.mark(end) }
+        }
     }
 
     // Coalesce all the events from one drag or one edit of a time field.
     func finishMarkEdit() {
         guard let before = markEdit?.before else { return }
         markEdit = nil
-        guard ClipSection.hundredths(before.start) != ClipSection.hundredths(start) ||
-              ClipSection.hundredths(before.end) != ClipSection.hundredths(end) else { return }
+        guard before.adding != addingClip || ClipSection.hundredths(before.selection.start) != ClipSection.hundredths(start) ||
+              ClipSection.hundredths(before.selection.end) != ClipSection.hundredths(end) else { return }
         markHistory.append(before)
     }
 
@@ -948,8 +1228,15 @@ final class TrimModel: ObservableObject {
         finishMarkEdit()
         guard let previous = markHistory.popLast() else { return }
         // Before the preview loads, zero stands in for the as-yet unknown end.
-        start = previous.start
-        end = previous.end == 0 ? duration : previous.end
+        pauseForEdit()
+        let switched = activeIndex != previous.index || addingClip != previous.adding || pinned.count != previous.pinned.count
+        activeIndex = previous.index
+        pinned = previous.pinned
+        addingClip = previous.adding
+        start = previous.selection.start
+        let restoredEnd = previous.selection.end == 0 && !addingClip ? duration : previous.selection.end
+        end = total > 0 ? min(restoredEnd, total) : restoredEnd
+        if switched { seek(to: start) }
         startText = ClipSection.mark(start)
         endText = ClipSection.mark(end)
         typedByUser = true
@@ -957,7 +1244,9 @@ final class TrimModel: ObservableObject {
 
     /// «Начало здесь»: if the video is already past the end mark, the end moves to the very end.
     func markStartHere() {
+        let newClip = addingClip
         beginMarkEdit(.setHere)
+        if newClip { end = duration }
         place(start: current, pushingEnd: true)
         finishMarkEdit()
     }
@@ -986,7 +1275,7 @@ final class TrimModel: ObservableObject {
 
     private func place(start newStart: Double, pushingEnd: Bool) {
         var s = min(max(0, newStart), max(0, duration - minimumGap))
-        if pushingEnd, s > end - minimumGap { end = duration }
+        if pushingEnd, !ClipSection(start: s, end: end).hasMinimumLength { end = duration }
         s = min(s, max(0, end - minimumGap))
         start = s
         startText = ClipSection.mark(start)
@@ -995,7 +1284,7 @@ final class TrimModel: ObservableObject {
 
     private func place(end newEnd: Double, pushingStart: Bool) {
         var e = min(max(0, newEnd), duration)
-        if pushingStart, e < start + minimumGap { start = 0 }
+        if pushingStart, !ClipSection(start: start, end: e).hasMinimumLength { start = 0 }
         e = max(e, min(duration, start + minimumGap))
         end = e
         startText = ClipSection.mark(start)
@@ -1010,16 +1299,30 @@ final class TrimModel: ObservableObject {
 
     func endTextEdited() {
         beginMarkEdit(.endField)
-        if let value = ClipSection.parse(endText) { end = max(0, value); typedByUser = true }
+        if let value = ClipSection.parse(endText) {
+            typedByUser = true
+            end = value
+            limitEnd(to: total)
+        }
+    }
+
+    private func limitEnd(to seconds: Double) {
+        guard seconds.isFinite, seconds > 0, ClipSection.parse(endText) != nil else { return }
+        // Enter commits the displayed, rounded value a second time. Keep
+        // the player's exact duration when it rounds down to that value.
+        guard ClipSection.hundredths(end) >= ClipSection.hundredths(seconds) else { return }
+        let exceedsEnd = end > seconds
+        end = seconds
+        if exceedsEnd { endText = ClipSection.mark(seconds) }
     }
 
     func commitStartText() {
-        startTextEdited()
+        if !addingClip { startTextEdited() }
         finishMarkEdit()
     }
 
     func commitEndText() {
-        endTextEdited()
+        if !addingClip { endTextEdited() }
         finishMarkEdit()
     }
 
@@ -1047,37 +1350,72 @@ final class TrimModel: ObservableObject {
 
     // MARK: Downloading the part
 
-    /// Puts the marked part into the download queue, with the choices of the main window.
-    /// The part of the whole file's size that the marks cover.
-    private func clipExpectedBytes(height: Int?, audioOnly: Bool, stripAudio: Bool) -> Int64? {
+    var exportTitle: String {
+        let n = selectedSections.count
+        if n == 1 { return localVideo == nil ? tr("Скачать фрагмент") : tr("Сохранить фрагмент") }
+        let ending = (11...14).contains(n % 100) ? 0 : n % 10
+        switch ending {
+        case 1: return localVideo == nil ? trf("Скачать %d фрагмент", n) : trf("Сохранить %d фрагмент", n)
+        case 2...4: return localVideo == nil ? trf("Скачать %d фрагмента", n) : trf("Сохранить %d фрагмента", n)
+        default: return localVideo == nil ? trf("Скачать %d фрагментов", n) : trf("Сохранить %d фрагментов", n)
+        }
+    }
+
+    private func clipExpectedBytes(_ clip: ClipSection, height: Int?, audioOnly: Bool, stripAudio: Bool) -> Int64? {
+        if let source = localVideo {
+            return source.estimatedBytes(for: clip, duration: total, audio: audioOnly ? .current : nil)
+        }
         guard total > 0, let whole = manager.expectedSize(height: height, audioOnly: audioOnly, stripAudio: stripAudio) else { return nil }
-        return Int64(Double(whole) * (end - start) / total)
+        return Int64(exactly: (Double(whole) * clip.length / total).rounded(.up))
+    }
+
+    private var clearNote: DispatchWorkItem?
+
+    private func showNote(_ text: String, error: Bool = false) {
+        clearNote?.cancel()
+        duplicateNote = error
+        queuedNote = text
+        let work = DispatchWorkItem { [weak self] in self?.queuedNote = nil }
+        clearNote = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + (error ? 4 : 8), execute: work)
     }
 
     func downloadClip(audioOnly: Bool, qualityHeight: Int, stripAudio: Bool, destination: URL) {
-        guard sectionIsValid else { return }
-        commitStartText(); commitEndText()      // a time typed a moment ago and not confirmed yet
-        guard sectionIsValid else { return }
-        let section = self.section
-        let maxHeight = manager.selectedHeight(qualityHeight)
-        let item = QueuedDownload(url: link, destination: destination, maxHeight: maxHeight,
-                                  audioOnly: audioOnly, stripAudio: stripAudio,
-                                  videoFormat: .current, audioFormat: .current,
-                                  knownTitle: title, section: section,
-                                  expectedBytes: clipExpectedBytes(height: maxHeight, audioOnly: audioOnly, stripAudio: stripAudio),
-                                  exactHeight: maxHeight != nil)
-        if DownloadQueue.shared.isActive(url: link, audioOnly: audioOnly, section: section) {
-            duplicateNote = true
-            queuedNote = tr("Этот отрывок уже скачивается или стоит в очереди")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.queuedNote = nil }
+        finishMarkEdit()
+        guard canExport, !(localWithoutAudio && audioOnly) else { return }
+        let stripAudio = stripAudio || localWithoutAudio
+        let maxHeight = localVideo == nil ? manager.selectedHeight(qualityHeight) : nil
+        let queue = DownloadQueue.shared
+        let clips = selectedSections
+        let source = localVideo?.usingAudio(from: player?.currentItem)
+        let items = clips.map { clip in
+            QueuedDownload(url: link, destination: destination, maxHeight: maxHeight,
+                           audioOnly: audioOnly, stripAudio: stripAudio,
+                           videoFormat: .current, audioFormat: .current,
+                           knownTitle: title, section: clip,
+                           expectedBytes: clipExpectedBytes(clip, height: maxHeight, audioOnly: audioOnly, stripAudio: stripAudio),
+                           exactHeight: maxHeight != nil, localVideo: source)
+        }
+        let key = editingKey
+        let submitted = { [weak self] in
+            guard let self, self.editingKey == key else { return }
+            self.showNote(items.count == 1 && self.localVideo == nil
+                ? tr("Фрагмент добавлен в загрузки. Выбери ещё один или закрой окно") : tr("Добавлено в очередь"))
+        }
+        if items.count > 1 {
+            let unsaved = items.filter {
+                DownloadHistory.shared.existingFile(url: $0.url, settingsKey: $0.settingsKey, in: $0.destination) == nil
+            }
+            if unsaved.isEmpty {
+                showNote(tr("Все выбранные фрагменты уже сохранены"))
+                return
+            }
+            if queue.submit(unsaved) > 0 { submitted(); return }
+        } else if let item = items.first, !queue.isActive(item) {
+            queue.submitUnlessDownloaded(item, onSubmitted: submitted)
             return
         }
-        DownloadQueue.shared.submitUnlessDownloaded(item) { [weak self] in
-            guard self?.editingKey == DownloadLink.key(item.url) else { return }
-            self?.duplicateNote = false
-            self?.queuedNote = tr("Фрагмент добавлен в загрузки. Выбери ещё один или закрой окно")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { self?.queuedNote = nil }
-        }
+        showNote(tr("Этот отрывок уже скачивается или стоит в очереди"), error: true)
     }
 }
 
@@ -1106,6 +1444,7 @@ struct TrimView: View {
 
     @ObservedObject private var link = LinkField.clip
     @FocusState private var linkFocused: Bool
+    @State private var receivingFile = false
     @ObservedObject private var manager: DownloadManager
     @ObservedObject private var languageSettings = LanguageSettings.shared
     @AppStorage("qualityHeight") private var qualityHeight = 0
@@ -1133,6 +1472,13 @@ struct TrimView: View {
             }
         }
         .frame(idealWidth: TrimWindowLayout.preferred.width, idealHeight: TrimWindowLayout.preferred.height)
+        .overlay {
+            if receivingFile {
+                RoundedRectangle(cornerRadius: 12).strokeBorder(Color.accentColor, lineWidth: 2)
+                    .padding(6).allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $receivingFile, perform: model.acceptDrop)
         .onAppear { model.linkChanged() }
         // Once the window starts working on the video, the cursor leaves the link field, so the keys work.
         .onChange(of: workStarted) { started in if started { linkFocused = false } }
@@ -1182,16 +1528,37 @@ struct TrimView: View {
 
     // MARK: Pieces
 
+    private func chooseVideo() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.movie, .video] + ["mkv", "webm", "avi", "flv", "ts", "m2ts"].compactMap { UTType(filenameExtension: $0) }
+        guard panel.runModal() == .OK, let file = panel.url else { return }
+        model.openLocal(file)
+    }
+
     private var linkField: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "link").font(.title3).foregroundStyle(.secondary)
-            TextField(tr("Вставь ссылку на видео"), text: $link.text)
-                .textFieldStyle(.plain)
-                .font(.title3)
-                .lineLimit(1)
-                .disableAutocorrection(true)
-                .focused($linkFocused)
-                .onSubmit { model.load(); linkFocused = false }
+        HStack(spacing: 10) {
+            if let source = model.localVideo {
+                Image(systemName: "film").font(.title3).foregroundStyle(.secondary)
+                Text(source.name).font(.title3).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 0)
+                Button { model.clearLocal(); linkFocused = true } label: {
+                    Image(systemName: "xmark.circle.fill")
+                }
+                .buttonStyle(.plain).foregroundStyle(.secondary)
+            } else {
+                Image(systemName: "link").font(.title3).foregroundStyle(.secondary)
+                TextField(tr("Вставь ссылку или перетащи видео"), text: $link.text)
+                    .textFieldStyle(.plain)
+                    .font(.title3)
+                    .lineLimit(1)
+                    .disableAutocorrection(true)
+                    .focused($linkFocused)
+                    .onSubmit { model.load(); linkFocused = false }
+            }
+            Button(action: chooseVideo) { Image(systemName: "folder").font(.title3) }
+                .buttonStyle(.plain).help(tr("Открыть видео"))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
@@ -1206,7 +1573,7 @@ struct TrimView: View {
             .aspectRatio(16.0 / 9.0, contentMode: .fit)
             .overlay { playerContent }
             .overlay(alignment: .bottomLeading) {
-                if model.phase == .ready {
+                if model.phase == .ready, model.localVideo == nil {
                     Text(tr("Просмотр в сниженном качестве. Скачается в том, что выбрано ниже"))
                         .font(.caption2)
                         .foregroundStyle(.white.opacity(0.6))
@@ -1222,8 +1589,10 @@ struct TrimView: View {
             RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.9))
             switch model.phase {
             case .empty:
-                Text(tr("Вставь ссылку и ролик откроется здесь"))
-                    .foregroundStyle(.white.opacity(0.6))
+                Button(action: chooseVideo) {
+                    Label(tr("Открыть видео"), systemImage: "folder")
+                }
+                .buttonStyle(.plain).foregroundStyle(.white.opacity(0.75))
             case .preparing(let percent):
                 VStack(spacing: 10) {
                     if let percent {
@@ -1283,7 +1652,6 @@ struct TrimView: View {
 
     private enum TimeField { case start, end }
     @FocusState private var focusedTime: TimeField?
-    @State private var previousFocus: TimeField?
 
     private var markRow: some View {
         HStack(spacing: 18) {
@@ -1295,12 +1663,7 @@ struct TrimView: View {
                       button: tr("Конец здесь")) { model.markEndHere() }
         }
         .opacity(model.linkIsUsable ? 1 : 0.4)
-        .onChange(of: focusedTime) { now in
-            // Leaving a field confirms what was typed in it.
-            if previousFocus == .start, now != .start { model.commitStartText() }
-            if previousFocus == .end, now != .end { model.commitEndText() }
-            previousFocus = now
-        }
+        .onChange(of: focusedTime) { _ in model.finishMarkEdit() }
     }
 
     private func markGroup(title: String, field: TimeField, text: Binding<String>,
@@ -1308,13 +1671,18 @@ struct TrimView: View {
                            button: String, action: @escaping () -> Void) -> some View {
         HStack(spacing: 8) {
             Text(title).font(.caption).foregroundStyle(.secondary)
-            TextField("", text: text, onCommit: commit)
+            TextField("", text: Binding(get: { text.wrappedValue }, set: {
+                text.wrappedValue = $0
+                edited()
+            }), onCommit: {
+                commit()
+                focusedTime = nil
+            })
                 .textFieldStyle(.roundedBorder)
                 .multilineTextAlignment(.center)
                 .frame(width: 96)
                 .font(.system(.body, design: .monospaced))
                 .focused($focusedTime, equals: field)
-                .onChange(of: text.wrappedValue) { _ in if focusedTime == field { edited() } }
                 .disabled(!model.linkIsUsable)
             Button(action: action) { Text(button) }
                 .buttonStyle(SoftPillStyle(compact: true))
@@ -1323,51 +1691,110 @@ struct TrimView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    // A silent source must not change the user's preferred mode for the next video.
+    private var audioOnly: Bool { downloadMode == "audio" && !model.localWithoutAudio }
+
     private var optionsRow: some View {
         VStack(spacing: 10) {
             HStack(spacing: 20) {
                 FormatSegments(title: tr("Видео"),
                                options: VideoFormat.allCases.map { ($0.rawValue, $0.title) },
-                               selected: videoFormat, active: downloadMode == "video", disabled: false) { picked in
+                               selected: videoFormat, active: !audioOnly, disabled: false) { picked in
                     videoFormat = picked
                     downloadMode = "video"
                 }
                 FormatSegments(title: tr("Звук"),
                                options: AudioFormat.allCases.map { ($0.rawValue, $0.title) },
-                               selected: audioFormat, active: downloadMode == "audio", disabled: false) { picked in
+                               selected: audioFormat, active: audioOnly, disabled: model.localWithoutAudio) { picked in
                     audioFormat = picked
                     downloadMode = "audio"
                 }
             }
             // Sound only has no picture to choose the quality of.
             HStack(spacing: 8) {
-                if downloadMode != "audio" {
-                    Toggle(tr("без звука"), isOn: $videoNoAudio)
+                if !audioOnly {
+                    Toggle(tr("без звука"), isOn: model.localWithoutAudio ? .constant(true) : $videoNoAudio)
                         .toggleStyle(.checkbox)
-                    Text("·")
-                    QualityPicker(manager: manager, stripAudio: videoNoAudio, height: $qualityHeight)
+                        .disabled(model.localWithoutAudio)
+                    if model.localVideo == nil {
+                        Text("·")
+                        QualityPicker(manager: manager, stripAudio: videoNoAudio, height: $qualityHeight)
+                    }
                 }
             }
             .frame(minHeight: 20)
             .font(.caption)
             .foregroundStyle(.secondary)
-            Text(sizeText)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
+            HStack(spacing: 8) {
+                if !model.pinned.isEmpty { clipSelector }
+                Button { model.addClip() } label: {
+                    Image(systemName: "plus.circle.fill").font(.system(size: 17))
+                }
+                .buttonStyle(.plain).foregroundStyle(Color.accentColor)
+                .disabled(!model.canAddClip)
+                .help(tr("Добавить фрагмент"))
+                if !model.addingClip {
+                    Text(sizeText)
+                        .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                        .lineLimit(1).layoutPriority(1)
+                }
+            }
+            .frame(height: 24)
         }
+    }
+
+    @ViewBuilder private var clipSelector: some View {
+        let clips = model.selectedSections
+        ScrollViewReader { reader in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(clips.indices, id: \.self) { i in
+                        let selected = !model.addingClip && model.activeIndex == i
+                        Button { model.selectClip(i) } label: {
+                            Text(String(i + 1))
+                                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                                .padding(.horizontal, 6).frame(minWidth: 24, minHeight: 22)
+                                .foregroundStyle(selected ? Color.white : Color.primary)
+                                .background(Capsule().fill(selected ? Color.accentColor : Color.primary.opacity(0.09)))
+                        }
+                        .buttonStyle(.plain)
+                        .help(ClipSection.mark(clips[i].start) + " – " + ClipSection.mark(clips[i].end))
+                        .id(i)
+                    }
+                    if model.addingClip {
+                        Text(String(clips.count + 1)).font(.system(size: 12, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 6).frame(minWidth: 24, minHeight: 22)
+                            .overlay(Capsule().strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 1, dash: [3, 2])))
+                            .id(clips.count)
+                    }
+                }
+            }
+            .onChange(of: model.activeIndex) { reader.scrollTo($0, anchor: .center) }
+            .onChange(of: clips.count) { _ in reader.scrollTo(model.activeIndex, anchor: .center) }
+        }
+        .frame(maxWidth: min(230, CGFloat(clips.count + (model.addingClip ? 1 : 0)) * 29 - 5))
+        Button { model.removeActiveClip() } label: { Image(systemName: "minus.circle").font(.system(size: 16)) }
+            .buttonStyle(.plain).foregroundStyle(.secondary).help(tr("Удалить фрагмент"))
     }
 
     /// «Фрагмент: 1:53 · ≈ 38 МБ (весь ролик: 214 МБ)» — the size is a guess from the whole video's size.
     private var sizeText: String {
         let length = ClipSection.mark(model.section.length)
         var text = tr("Фрагмент:") + " " + length
+        if let source = model.localVideo {
+            if model.sectionIsValid, let bytes = source.estimatedBytes(for: model.section, duration: model.duration,
+                                                audio: audioOnly ? .current : nil), bytes > 0 {
+                text += " · ≈ " + ContentView.formatBytes(bytes)
+            }
+            return text
+        }
         let height = (qualityHeight == 0 || !manager.availableHeights.contains(qualityHeight))
             ? manager.availableHeights.first : qualityHeight
-        let whole: Int64? = downloadMode == "audio" ? (audioFormat == AudioFormat.mp3.rawValue ? manager.approxAudioBytes : nil)
+        let whole: Int64? = audioOnly ? (audioFormat == AudioFormat.mp3.rawValue ? manager.approxAudioBytes : nil)
             : manager.expectedSize(height: height, audioOnly: false, stripAudio: videoNoAudio)
-        if let whole, model.total > 0 {
-            let part = Int64(Double(whole) * (model.end - model.start) / model.total)
+        if let whole, model.total > 0, model.sectionIsValid,
+           let part = Int64(exactly: (Double(whole) * model.section.length / model.total).rounded(.up)) {
             text += " · ≈ " + ContentView.formatBytes(part) + " (" + tr("весь ролик:") + " " + ContentView.formatBytes(whole) + ")"
         }
         return text
@@ -1377,12 +1804,16 @@ struct TrimView: View {
         VStack(spacing: 8) {
             // Notes have a line of their own: beside the buttons they squeezed the labels into two lines.
             Group {
-                if model.linkIsUsable && ClipSection.parse(model.startText) == nil {
-                    Text(tr("Проверь время начала фрагмента")).foregroundStyle(.red)
-                } else if model.linkIsUsable && ClipSection.parse(model.endText) == nil {
-                    Text(tr("Проверь время конца фрагмента")).foregroundStyle(.red)
+                if let hint = model.markHint {
+                    Text(hint).foregroundStyle(.red)
+                } else if model.checkingLocalFile && model.previewReady {
+                    Text(tr("Готовлю просмотр…")).foregroundStyle(.secondary)
+                } else if let pair = model.matchingClips {
+                    Text(trf("Фрагменты %d и %d совпадают. Измени границы или удали один из них", pair.first, pair.second)).foregroundStyle(.red)
                 } else if let note = model.queuedNote {
-                    Text(note).foregroundStyle(model.duplicateNote ? .red : .green)
+                    Text(retranslated(note) ?? note).foregroundStyle(model.duplicateNote ? .red : .green)
+                } else if model.localWithoutAudio {
+                    Text(tr("В этом видео нет звука")).foregroundStyle(.secondary)
                 } else {
                     Text(" ")
                 }
@@ -1404,12 +1835,13 @@ struct TrimView: View {
                 Button { onClose() } label: { Text(tr("Закрыть")).lineLimit(1).fixedSize() }
                     .buttonStyle(SoftPillStyle())
                 Button {
-                    model.downloadClip(audioOnly: downloadMode == "audio", qualityHeight: qualityHeight,
+                    model.downloadClip(audioOnly: audioOnly, qualityHeight: qualityHeight,
                                        stripAudio: videoNoAudio, destination: URL(fileURLWithPath: destinationPath))
-                } label: { Text(tr("Скачать фрагмент")).lineLimit(1).fixedSize() }
+                } label: { Text(model.exportTitle).lineLimit(1).fixedSize() }
                     .buttonStyle(PrimaryPillStyle())
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(!model.sectionIsValid)
+                    // Return in a time field commits that edit only.
+                    .keyboardShortcut(focusedTime == nil ? .defaultAction : nil)
+                    .disabled(!model.canExport)
             }
         }
     }
@@ -1595,10 +2027,16 @@ private struct TrimTimeline: View {
             .offset(x: TimelineRuler.inset, y: 7)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
-            segment(model.start, model.end, visible, scale, height: 6, color: .accentColor)
-                .offset(x: TimelineRuler.inset)
-            if visible.contains(model.start) { handle(at: model.start - visible.lowerBound, scale: scale) }
-            if visible.contains(model.end) { handle(at: model.end - visible.lowerBound, scale: scale) }
+            ForEach(Array(model.pinned.enumerated()), id: \.offset) { _, clip in
+                segment(clip.start, clip.end, visible, scale, height: 6, color: .accentColor.opacity(0.45))
+                    .offset(x: TimelineRuler.inset)
+            }
+            if !model.addingClip {
+                segment(model.start, model.end, visible, scale, height: 6, color: .accentColor)
+                    .offset(x: TimelineRuler.inset)
+                if visible.contains(model.start) { handle(at: model.start - visible.lowerBound, scale: scale) }
+                if visible.contains(model.end) { handle(at: model.end - visible.lowerBound, scale: scale) }
+            }
         }
     }
 
@@ -1718,8 +2156,12 @@ private struct TrimTimeline: View {
                 let delta = value.translation.width
                 if dragTarget == nil {
                     freezeScale()
-                    dragTarget = ruler.dragTarget(from: value.startLocation, delta: delta,
-                                                  start: model.start, end: model.end)
+                    if model.addingClip {
+                        if abs(delta) >= 3 { dragTarget = .playhead }
+                    } else {
+                        dragTarget = ruler.dragTarget(from: value.startLocation, delta: delta,
+                                                      start: model.start, end: model.end)
+                    }
                 }
                 func shifted(_ initial: Double) -> Double {
                     min(visible.upperBound, max(visible.lowerBound, initial + delta / scale))
@@ -1733,7 +2175,8 @@ private struct TrimTimeline: View {
             }
             .onEnded { value in
                 if dragTarget == nil {
-                    model.clickTimeline(at: ruler.clickTime(at: value.startLocation.x, start: model.start))
+                    let x = value.startLocation.x
+                    model.clickTimeline(at: model.addingClip ? ruler.time(x) : ruler.clickTime(at: x, start: model.start))
                 } else {
                     model.finishMarkEdit()
                 }
@@ -1828,6 +2271,7 @@ struct KeysHint: View {
         ([.text(","), .text(".")], "покадровая перемотка"),
         ([.text("I"), .text("O")], "отметить начало и конец отрезка"),
         ([.text("0–9")], "быстрый переход по видео (5 это середина)"),
+        ([.text("⌫")], "Удалить фрагмент"),
     ]
 
     var body: some View {

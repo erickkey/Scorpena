@@ -103,10 +103,18 @@ sh Scripts/package.sh ~/Desktop/Scorpena.app ~/Desktop
 
 `build-app.sh` компилирует Swift через `swiftc`, собирает `.app`, скачивает
 yt-dlp (с проверкой SHA-256), ffmpeg и deno, подписывает ad-hoc. `package.sh`
-делает `Scorpena.dmg` (окно со стрелкой → «Программы»), `Scorpena.zip` и
-`VideoDownloader.dmg` — то же приложение в папке со старым именем: программы версии
-2.1 и старше обновляются, скачивая именно `VideoDownloader.dmg`, поэтому этот файл
-нужно прикладывать к каждому релизу.
+создаёт установщик `Scorpena.dmg` и локальный архив `Scorpena.zip`.
+Для обновления с версии 2.1 или более ранней версии нужно вручную скачать
+и установить `Scorpena.dmg`.
+
+Для ручной проверки собирай копию в отдельной папке командой
+`SCORPENA_REVIEW_BUILD=1 sh Scripts/build-app.sh "$(mktemp -d)"`.
+Для автоматической проверки `Scripts/e2e.sh` использует `SCORPENA_TEST_BUILD=1`
+и включает тестовые команды. Оба режима используют отдельные идентификаторы
+и папки данных. Для разовой проверки можно указать `SCORPENA_SUPPORT_DIR`.
+Тестовый процесс, в том числе для снимков окон, должен называться `ScorpenaTest`.
+Не используй префикс `VideoDownloader` для тестовых процессов. По нему старые
+версии Scorpena находят системные отчёты о сбоях.
 
 Проверка типов без сборки:
 
@@ -119,7 +127,7 @@ swiftc -typecheck -sdk "$(xcrun --show-sdk-path)" -target arm64-apple-macosx13.0
 1. В `Scripts/build-app.sh` поднять `APP_VERSION`, в `ContentView.swift` добавить
    текст в `changelog` для этой версии.
 2. Собрать и упаковать (см. выше).
-3. Создать релиз на GitHub с **двумя** файлами: `Scorpena.dmg` и `VideoDownloader.dmg`.
+3. Приложить к релизу на GitHub только `Scorpena.dmg`.
 4. Последним поднять `version.json` в корне репозитория — только после этого
    у пользователей загорится «Доступно обновление».
 

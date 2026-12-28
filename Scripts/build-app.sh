@@ -15,23 +15,37 @@ APP="$OUT/Scorpena.app"
 SDK="$(xcrun --show-sdk-path)"
 DT="13.0"
 BUNDLE_ID="com.yaroslavlukyanov.VideoDownloader"
+EXECUTABLE="VideoDownloader"
+EXTRA=""
+# Older releases find crash reports by the VideoDownloader filename prefix.
+# Give both kinds of test builds a different process name, even on first launch.
+if [ "${SCORPENA_TEST_BUILD:-}" = 1 ]; then
+    if [ "${SCORPENA_REVIEW_BUILD:-}" = 1 ]; then
+        echo "Choose either SCORPENA_TEST_BUILD or SCORPENA_REVIEW_BUILD" >&2
+        exit 1
+    fi
+    BUNDLE_ID="com.yaroslavlukyanov.scorpena.e2e"
+    EXECUTABLE="ScorpenaTest"
+    EXTRA="-D SCORPENA_TEST"
+elif [ "${SCORPENA_REVIEW_BUILD:-}" = 1 ]; then
+    BUNDLE_ID="com.yaroslavlukyanov.Scorpena.Review"
+    EXECUTABLE="ScorpenaTest"
+    EXTRA="-D SCORPENA_REVIEW"
+fi
 FFMPEG_TAG="b6.0"
 DENO_TAG="v2.9.8"   # JS engine yt-dlp needs to solve YouTube challenges
 
 # Bump this for every release that should trigger the in-app "update available"
 # notice (must match the "version" in version.json on GitHub).
-APP_VERSION="3.3"
+APP_VERSION="4.0"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/bin"
 
 echo "==> compiling Swift (arm64 + x86_64)"
 BUILD="$(mktemp -d)"
-# SCORPENA_TEST_BUILD=1 adds the hooks that the end-to-end test (Scripts/e2e.sh) drives the program with;
-# a normal build does not contain them at all. SCORPENA_ARCHS="arm64" builds for one processor only.
+# SCORPENA_ARCHS="arm64" builds for one processor only.
 ARCHS="${SCORPENA_ARCHS:-arm64 x86_64}"
-EXTRA=""
-[ "${SCORPENA_TEST_BUILD:-}" = 1 ] && EXTRA="-D SCORPENA_TEST"
 for arch in $ARCHS; do
     swiftc -O -parse-as-library -swift-version 5 $EXTRA \
         -sdk "$SDK" -target "${arch}-apple-macos${DT}" \
@@ -39,9 +53,9 @@ for arch in $ARCHS; do
         -o "$BUILD/vd-${arch}"
 done
 if [ "$ARCHS" = "arm64 x86_64" ]; then
-    lipo -create "$BUILD/vd-arm64" "$BUILD/vd-x86_64" -o "$APP/Contents/MacOS/VideoDownloader"
+    lipo -create "$BUILD/vd-arm64" "$BUILD/vd-x86_64" -o "$APP/Contents/MacOS/$EXECUTABLE"
 else
-    cp "$BUILD/vd-${ARCHS%% *}" "$APP/Contents/MacOS/VideoDownloader"
+    cp "$BUILD/vd-${ARCHS%% *}" "$APP/Contents/MacOS/$EXECUTABLE"
 fi
 rm -rf "$BUILD"
 
@@ -56,7 +70,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 	<key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
 	<!-- the executable keeps its old name on purpose: apps that are already installed (≤ 2.1)
 	     check for Contents/MacOS/VideoDownloader before they accept an update -->
-	<key>CFBundleExecutable</key><string>VideoDownloader</string>
+	<key>CFBundleExecutable</key><string>${EXECUTABLE}</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>CFBundleShortVersionString</key><string>${APP_VERSION}</string>
 	<key>CFBundleVersion</key><string>${APP_VERSION}</string>
@@ -156,7 +170,7 @@ codesign --verify --deep --strict "$APP" \
 
 echo
 echo "built: $APP"
-echo "arch:  $(lipo -archs "$APP/Contents/MacOS/VideoDownloader")"
+echo "arch:  $(lipo -archs "$APP/Contents/MacOS/$EXECUTABLE")"
 echo "  yt-dlp: $(lipo -archs "$BIN/yt-dlp")"
 echo "  ffmpeg: $(lipo -archs "$BIN/ffmpeg")"
 echo "  deno:   $(lipo -archs "$BIN/deno")"

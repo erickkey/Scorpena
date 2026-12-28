@@ -127,27 +127,83 @@ final class ToolAutoUpdater {
     private static func newDir(in bin: URL) -> URL { bin.appendingPathComponent(".ytdlp-new", isDirectory: true) }
     private static func oldDir(in bin: URL) -> URL { bin.appendingPathComponent(".ytdlp-old", isDirectory: true) }
 
-    /// If the app was quit in the middle of a swap (the live yt-dlp is missing
-    /// but the previous build is still parked aside), puts the previous build
-    /// back; otherwise just clears leftovers. Call once at launch.
+    /// Only run a self-test on startup if there was an interrupted swap.
     static func recoverInterruptedSwap() {
         guard let binPath = ToolLocator.bundledBinDirectory else { return }
         let bin = URL(fileURLWithPath: binPath, isDirectory: true)
+        if !recoverInterruptedSwap(in: bin) { shared.log("interrupted swap not resolved, retaining rollback files") }
+    }
+
+    private static func kind(_ url: URL) -> mode_t? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return nil }
+        return info.st_mode & S_IFMT
+    }
+
+    /// Both pieces must be present, and the executable must actually load
+    /// those libraries. A failed process can still print a valid version.
+    private static func workingVersion(in folder: URL) -> String? {
+        let binary = folder.appendingPathComponent("yt-dlp")
+        guard kind(folder) == S_IFDIR, kind(binary) == S_IFREG,
+              kind(folder.appendingPathComponent("_internal")) == S_IFDIR,
+              let result = run(binary.path, ["--version"], timeout: 15), result.status == 0 else { return nil }
+        let version = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard version.range(of: #"^[0-9]{4}\.[0-9]{1,2}\.[0-9]{1,2}(\.[0-9]+)?$"#, options: .regularExpression) != nil
+        else { return nil }
+        return version
+    }
+
+    /// Keep the original contents of .ytdlp-old until the installed pair passes
+    /// the same test as the staged pair. If recovery itself is interrupted the
+    /// staging folder tells the next launch to finish both replacements.
+    static func recoverInterruptedSwap(in bin: URL, rollback: Bool = false) -> Bool {
         let fm = FileManager.default
         let old = oldDir(in: bin)
-        let liveOK = fm.isExecutableFile(atPath: bin.appendingPathComponent("yt-dlp").path)
-            && fm.fileExists(atPath: bin.appendingPathComponent("_internal").path)
-        if !liveOK, fm.fileExists(atPath: old.path) {
-            for name in ["yt-dlp", "_internal"] {
-                let live = bin.appendingPathComponent(name), parked = old.appendingPathComponent(name)
-                if fm.fileExists(atPath: parked.path) {
-                    try? fm.removeItem(at: live)
-                    try? fm.moveItem(at: parked, to: live)
+        guard kind(bin) == S_IFDIR else { return false }
+        if let type = kind(old) {
+            guard type == S_IFDIR else { return false }
+            let stage = old.appendingPathComponent(".restore", isDirectory: true)
+            if rollback || kind(stage) != nil || workingVersion(in: bin) == nil {
+                do {
+                    // Keep the marker in place even between two recovery attempts.
+                    if kind(stage) == nil { try fm.createDirectory(at: stage, withIntermediateDirectories: false) }
+                    guard kind(stage) == S_IFDIR else { return false }
+                    // A crash between the first two moves leaves half of the
+                    // previous build in each directory. Never consume either.
+                    var replacements = [String]()
+                    for name in ["yt-dlp", "_internal"] {
+                        let source = old.appendingPathComponent(name)
+                        let parked = kind(source) != nil
+                        let item = parked ? source : bin.appendingPathComponent(name)
+                        guard kind(item) == (name == "yt-dlp" ? S_IFREG : S_IFDIR) else { return false }
+                        let destination = stage.appendingPathComponent(name)
+                        if kind(destination) != nil { try fm.removeItem(at: destination) }
+                        // Keep the installed file identities on local volumes.
+                        // Verification only reads these files, and links leave
+                        // the originals in place even during a low-space repair.
+                        do { try fm.linkItem(at: item, to: destination) }
+                        catch {
+                            if kind(destination) != nil { try fm.removeItem(at: destination) }
+                            try fm.copyItem(at: item, to: destination)
+                        }
+                        if parked { replacements.append(name) }
+                    }
+                    guard let version = workingVersion(in: stage) else { return false }
+                    for name in replacements {
+                        let live = bin.appendingPathComponent(name)
+                        let flags = kind(live) == nil ? RENAME_EXCL : RENAME_SWAP
+                        guard renamex_np(stage.appendingPathComponent(name).path, live.path, UInt32(flags)) == 0
+                        else { return false }
+                    }
+                    guard workingVersion(in: bin) == version else { return false }
+                } catch {
+                    return false
                 }
             }
+            do { try fm.removeItem(at: old) } catch { return false }
         }
-        try? fm.removeItem(at: old)
         try? fm.removeItem(at: newDir(in: bin))
+        return true
     }
 
     // MARK: Update flow (background queue)
@@ -178,6 +234,10 @@ final class ToolAutoUpdater {
         stage?(.checking)
 
         let bin = URL(fileURLWithPath: ytDlp).deletingLastPathComponent()
+        guard Self.kind(Self.oldDir(in: bin)) == nil else {
+            log("previous rollback still pending, retaining the backup")
+            return .failed
+        }
         guard fm.fileExists(atPath: bin.appendingPathComponent("_internal").path) else {
             log("this yt-dlp isn't the folder build — not updating it")
             return .failed
@@ -205,7 +265,6 @@ final class ToolAutoUpdater {
 
         let fresh = Self.newDir(in: bin), parked = Self.oldDir(in: bin)
         try? fm.removeItem(at: fresh)
-        try? fm.removeItem(at: parked)
         defer { try? fm.removeItem(at: fresh) }
 
         // 1. download + checksum
@@ -254,8 +313,7 @@ final class ToolAutoUpdater {
         // 3. the new build must work before it replaces anything
         stage?(.verifying)
         let candidate = fresh.appendingPathComponent("yt-dlp").path
-        let reported = DownloadManager.captureOutput(candidate, ["--version"])?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let reported = Self.workingVersion(in: fresh)
         guard reported == latest else {
             log("new build reports \(reported ?? "nothing"), expected \(latest) — not installing")
             DiagnosticReporter.report(.ytDlpRolledBack,
@@ -284,14 +342,16 @@ final class ToolAutoUpdater {
             log("could not swap the files in (is the app folder writable?) — keeping \(current)")
             return .failed
         }
-        let after = DownloadManager.captureOutput(ytDlp, ["--version"])?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let after = Self.workingVersion(in: bin)
         if after != latest {
             log("after the swap yt-dlp reports \(after ?? "nothing") — putting \(current) back")
             DiagnosticReporter.report(.ytDlpRolledBack,
                 details: "yt-dlp \(current) → \(latest): после замены файлов версия \(after ?? "не определилась"), откат.")
-            swapBack(bin: bin, parked: parked)
             markSkipped(latest)
+            guard Self.recoverInterruptedSwap(in: bin, rollback: true) else {
+                log("rollback could not be verified, retaining the backup")
+                return .failed
+            }
             return .keptOld(current: current, rejected: latest)
         }
         try? fm.removeItem(at: parked)
@@ -328,8 +388,8 @@ final class ToolAutoUpdater {
 
     private func swap(bin: URL, fresh: URL, parked: URL) -> Bool {
         let fm = FileManager.default
+        guard (try? fm.createDirectory(at: parked, withIntermediateDirectories: false)) != nil else { return false }
         do {
-            try fm.createDirectory(at: parked, withIntermediateDirectories: true)
             try fm.moveItem(at: bin.appendingPathComponent("yt-dlp"), to: parked.appendingPathComponent("yt-dlp"))
             try fm.moveItem(at: bin.appendingPathComponent("_internal"), to: parked.appendingPathComponent("_internal"))
             try fm.moveItem(at: fresh.appendingPathComponent("yt-dlp"), to: bin.appendingPathComponent("yt-dlp"))
@@ -337,24 +397,11 @@ final class ToolAutoUpdater {
             return true
         } catch {
             log("swap step failed: \(error.localizedDescription)")
-            swapBack(bin: bin, parked: parked)
+            if !Self.recoverInterruptedSwap(in: bin, rollback: true) {
+                log("failed to restore the previous build, retaining the backup")
+            }
             return false
         }
-    }
-
-    /// Puts the parked (previous) build back in place of whatever is live.
-    private func swapBack(bin: URL, parked: URL) {
-        let fm = FileManager.default
-        for name in ["yt-dlp", "_internal"] {
-            let live = bin.appendingPathComponent(name), old = parked.appendingPathComponent(name)
-            guard fm.fileExists(atPath: old.path) else { continue }
-            try? fm.removeItem(at: live)
-            do { try fm.moveItem(at: old, to: live) } catch { log("ROLLBACK FAILED for \(name): \(error.localizedDescription)") }
-        }
-        try? fm.removeItem(at: parked)
-        let restored = DownloadManager.captureOutput(bin.appendingPathComponent("yt-dlp").path, ["--version"])?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "?"
-        log("rolled back, installed version is now \(restored)")
     }
 
     // MARK: Network + hashing

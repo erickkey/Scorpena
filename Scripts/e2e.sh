@@ -15,8 +15,9 @@ mkdir -p "$WORK/app"
 echo "== building the test build (arm64 only)"
 SCORPENA_TEST_BUILD=1 SCORPENA_ARCHS=arm64 sh Scripts/build-app.sh "$WORK/app" > "$WORK/build.log" 2>&1 \
     || { echo "FAIL  the test build did not build"; tail -5 "$WORK/build.log"; exit 1; }
-/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE" "$APP/Contents/Info.plist"
-codesign --force --deep -s - "$APP" > /dev/null 2>&1
+test "$(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist")" = "$BUNDLE"
+test "$(plutil -extract CFBundleExecutable raw "$APP/Contents/Info.plist")" = ScorpenaTest
+test -x "$APP/Contents/MacOS/ScorpenaTest"
 FFMPEG="$APP/Contents/Resources/bin/ffmpeg"
 
 defaults write "$BUNDLE" appLanguage ru

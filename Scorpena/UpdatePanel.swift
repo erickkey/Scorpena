@@ -14,9 +14,17 @@ final class UpdatePanel: ObservableObject {
         case downloading(Double)
         case verifying
         case installing
+        case finishing                  // the old installer is checking this launch
         case finished(String)           // version now installed
         case rolledBack
         case failed(String)
+
+        var blocksUserExit: Bool {
+            switch self {
+            case .downloading, .verifying, .installing, .finishing: return true
+            case .confirm, .downloadRunning, .finished, .rolledBack, .failed: return false
+            }
+        }
     }
 
     @Published private(set) var phase: Phase = .confirm("")
@@ -31,7 +39,7 @@ final class UpdatePanel: ObservableObject {
     private var window: NSWindow?
 
     func show(_ phase: Phase, onClosed: @escaping () -> Void = {}) {
-        self.phase = phase
+        update(phase)
         if let window, window.isVisible {
             self.onClosed = onClosed
             window.makeKeyAndOrderFront(nil)
@@ -45,20 +53,39 @@ final class UpdatePanel: ObservableObject {
         win.title = "Scorpena – video downloader"
         win.isReleasedWhenClosed = false
         win.isRestorable = false
-        var size = NSSize(width: 440, height: 270)
-        if highlightsVersion != nil {
-            hosting.view.layoutSubtreeIfNeeded()
-            size.height = max(size.height, ceil(hosting.view.fittingSize.height))
-        }
-        win.setContentSize(size)
-        win.centerExactlyOnScreen()
+        fit(win)
         win.makeKeyAndOrderFront(nil)
         window = win
     }
 
-    func update(_ phase: Phase) { self.phase = phase }
+    private func fit(_ win: NSWindow) {
+        var size = NSSize(width: 440, height: 270)
+        if highlightsVersion != nil {
+            // The existing controller can still be laying out the progress view.
+            let notes = NSHostingView(rootView: UpdatePanelView(panel: self))
+            size.height = max(size.height, ceil(notes.fittingSize.height))
+        }
+        win.setContentSize(size)
+        win.centerExactlyOnScreen()
+    }
+
+    func update(_ phase: Phase) {
+        let previous = self.phase
+        self.phase = phase
+        if previous.blocksUserExit != phase.blocksUserExit {
+            MainWindow.shared.window?.standardWindowButton(.closeButton)?.isEnabled = !phase.blocksUserExit
+        }
+        if case .finished = phase, let window { fit(window) }
+    }
+
+    func preventUserExit() -> Bool {
+        guard phase.blocksUserExit else { return false }
+        window?.makeKeyAndOrderFront(nil)
+        return true
+    }
 
     func close() {
+        guard !phase.blocksUserExit else { return }
         window?.close()
         window = nil
         let callback = onClosed
@@ -92,6 +119,7 @@ private struct UpdatePanelView: View {
             } else if !detail.isEmpty {
                 Text(detail)
                     .font(.callout)
+                    .frame(maxWidth: detailWidth)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
@@ -109,7 +137,7 @@ private struct UpdatePanelView: View {
         switch panel.phase {
         case .downloading(let fraction):
             ProgressView(value: fraction).progressViewStyle(.linear)
-        case .verifying, .installing:
+        case .verifying, .installing, .finishing:
             ProgressView().progressViewStyle(.linear)
         default:
             EmptyView()
@@ -128,7 +156,7 @@ private struct UpdatePanelView: View {
         case .rolledBack, .failed:
             DialogButton(title: tr("Закрыть")) { panel.close() }
             DialogButton(title: tr("Скачать вручную"), primary: true) { panel.openDownloadPage() }
-        case .downloading, .verifying, .installing:
+        case .downloading, .verifying, .installing, .finishing:
             EmptyView()
         }
     }
@@ -137,12 +165,17 @@ private struct UpdatePanelView: View {
         switch panel.phase {
         case .confirm(let version):  return trf("Вышла новая версия %@", version)
         case .downloadRunning:       return tr("Сейчас идёт скачивание")
-        case .downloading:           return tr("Загружаю новую версию…")
-        case .verifying:             return tr("Проверяю загрузку…")
-        case .installing:            return tr("Ставлю обновление…")
+        case .downloading, .verifying, .installing, .finishing:
+            return tr("Идёт обновление…")
         case .finished(let version): return trf("Готово! Теперь у тебя версия %@ ✅", version)
-        case .rolledBack, .failed:   return tr("Обновиться не получилось")
+        case .rolledBack, .failed:   return AppInstaller.failureTitle
         }
+    }
+
+    // Keep the last sentence together in the Chinese confirmation.
+    private var detailWidth: CGFloat? {
+        if case .confirm = panel.phase, languageSettings.language == .zh { return 266 }
+        return nil
     }
 
     private var detail: String {
@@ -157,12 +190,15 @@ private struct UpdatePanelView: View {
             return tr("Убеждаюсь, что всё скачалось без повреждений.")
         case .installing:
             return tr("Сейчас программа перезапустится.")
+        case .finishing:
+            return ""
         case .finished(let version):
             return ContentView.updateSummaries[version].map(tr) ?? ""
         case .rolledBack:
             return tr("Обновление не установилось. Сейчас работает прежняя версия.")
         case .failed(let reason):
-            return [reason, tr("Осталась прежняя версия")].filter { !$0.isEmpty }.joined(separator: "\n")
+            let localized = retranslated(reason) ?? reason
+            return localized == AppInstaller.failureTitle ? "" : localized
         }
     }
 }

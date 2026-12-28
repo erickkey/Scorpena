@@ -15,11 +15,43 @@ struct HistoryItem: Codable, Identifiable, Equatable {
     /// Where the finished file went, and the choices it was made with (format, quality,
     /// no-audio, clip): the same link with the same choices is «already downloaded».
     var filePath: String? = nil
+    var localVideo: LocalVideo? = nil
     var settingsKey: String? = nil
+    /// Keep a fallback visible in history without treating it as a completed
+    /// request for sound. Older entries and deliberate mutes remain reusable.
+    var audioCheck: DownloadAudio.Check? = nil
+    var matchesRequestedAudio: Bool { audioCheck == nil || audioCheck == .present }
     /// Length of the video in seconds (of the clip, for a clip).
     var duration: Double? = nil
     /// Size of the finished file in bytes.
     var fileSize: Int64? = nil
+    /// Keep a single visible row even after the same export went to other folders.
+    /// Old history files store only the most recent path and size.
+    struct Output: Codable, Equatable {
+        let path: String
+        let size: Int64?
+    }
+    var earlierOutputs: [Output]? = nil
+    var outputs: [Output] {
+        let current = filePath.map { [Output(path: $0, size: fileSize)] } ?? []
+        return current + (earlierOutputs ?? [])
+    }
+
+    func availableOutput(in destination: URL? = nil) -> URL? {
+        let folder = destination?.resolvingSymlinksInPath().standardizedFileURL.path
+        for output in outputs {
+            let file = URL(fileURLWithPath: output.path)
+            if let folder, file.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path != folder {
+                continue
+            }
+            guard let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  info.isRegularFile == true, let size = info.fileSize, size > 0,
+                  output.size == nil || output.size == Int64(size) else { continue }
+            return file
+        }
+        return nil
+    }
+
     /// Position in the original video. A clip's duration alone cannot tell us this.
     var clipStart: Double? = nil
 
@@ -83,30 +115,40 @@ final class DownloadHistory: ObservableObject {
     /// Call on the main thread right after a download finishes successfully.
     func record(url: String, audioOnly: Bool, ytDlp: String?, cookieArgs: [String],
                 filePath: String? = nil, settingsKey: String? = nil, section: ClipSection? = nil, fileSize: Int64? = nil,
-                ffmpeg: String? = nil) {
+                ffmpeg: String? = nil, audioCheck: DownloadAudio.Check = .present, localVideo: LocalVideo? = nil) {
         // Same link: the new entry replaces the old one, unless the old one is a different file
         // (another clip, another format) — that one stays.
         let linkKey = DownloadLink.key(url)
         func isSame(_ old: HistoryItem) -> Bool {
-            !old.isPlaylist && DownloadLink.key(old.url) == linkKey && (old.settingsKey == nil || settingsKey == nil || old.settingsKey == settingsKey)
+            !old.isPlaylist && DownloadLink.key(old.url) == linkKey &&
+                old.matchesRequestedAudio == (audioCheck == .present) &&
+                (old.settingsKey == nil || settingsKey == nil || old.settingsKey == settingsKey)
         }
         let previous = items.first(where: isSame) ?? items.first { !$0.isPlaylist && DownloadLink.key($0.url) == linkKey }
         items.removeAll(where: isSame)
         var item = HistoryItem(url: url,
-                               title: previous?.title,
+                               title: localVideo?.name ?? previous?.title,
                                thumbnailFile: previous?.hasFrame == true ? nil : previous?.thumbnailFile,
                                audioOnly: audioOnly,
                                date: Date())
+        item.localVideo = localVideo
         item.filePath = filePath
         item.settingsKey = settingsKey
+        item.audioCheck = audioCheck == .present ? nil : audioCheck
         item.fileSize = fileSize
+        if let filePath, let settingsKey, let previous, previous.settingsKey == settingsKey,
+           previous.audioOnly == audioOnly, previous.audioCheck == item.audioCheck,
+           previous.localVideo == localVideo {
+            let otherCopies = previous.outputs.filter { $0.path != filePath }
+            if !otherCopies.isEmpty { item.earlierOutputs = otherCopies }
+        }
         item.clipStart = section?.start
         item.duration = section?.length ?? (previous?.settingsKey == nil || previous?.settingsKey == settingsKey ? previous?.duration : nil)
         items.insert(item, at: 0)
         prune()
 
         prepareFrame(for: item, ffmpeg: ffmpeg)
-        if item.title == nil || item.thumbnailFile == nil || item.duration == nil, let ytDlp {
+        if localVideo == nil, item.title == nil || item.thumbnailFile == nil || item.duration == nil, let ytDlp {
             fetchMetadata(for: item.id, url: url, ytDlp: ytDlp, cookieArgs: cookieArgs)
         }
     }
@@ -135,8 +177,11 @@ final class DownloadHistory: ObservableObject {
     /// their title in the folder the downloads go to (and then remembered).
     func fileURL(for item: HistoryItem) -> URL? {
         let fm = FileManager.default
-        if let path = item.filePath { return fm.fileExists(atPath: path) ? URL(fileURLWithPath: path) : nil }
-        if item.isPlaylist { return nil }      // a playlist: only its remembered folder (above)
+        if item.isPlaylist {
+            guard let path = item.filePath, fm.fileExists(atPath: path) else { return nil }
+            return URL(fileURLWithPath: path)
+        }
+        if item.filePath != nil { return item.availableOutput() }
         guard let title = item.title else { return nil }
         func plain(_ text: String) -> String { text.lowercased().filter { $0.isLetter || $0.isNumber } }
         let wanted = plain(title)
@@ -158,13 +203,11 @@ final class DownloadHistory: ObservableObject {
     }
 
     /// The file of an earlier download of this link with the same choices, if it is still there.
-    func existingFile(url: String, settingsKey: String) -> URL? {
+    func existingFile(url: String, settingsKey: String, in destination: URL? = nil) -> URL? {
         let wanted = DownloadLink.key(url)
-        for item in items where item.settingsKey == settingsKey
-            && DownloadLink.key(item.url) == wanted {
-            if let path = item.filePath, FileManager.default.fileExists(atPath: path) {
-                return URL(fileURLWithPath: path)
-            }
+        for item in items where item.matchesRequestedAudio && item.settingsKey == settingsKey
+            && DownloadLink.key(item.url) == wanted && item.localVideo?.isCurrent != false {
+            if let file = item.availableOutput(in: destination) { return file }
         }
         return nil
     }
@@ -317,7 +360,7 @@ final class DownloadHistory: ObservableObject {
     /// Entries made before lengths were kept get theirs, a few at a time, one after another.
     func fillMissingDurations(ytDlp: String?) {
         guard let ytDlp, !backfilling else { return }
-        let missing = items.filter { $0.duration == nil && !$0.isPlaylist }.prefix(12).map { ($0.id, $0.url) }
+        let missing = items.filter { $0.duration == nil && !$0.isPlaylist && $0.localVideo == nil }.prefix(12).map { ($0.id, $0.url) }
         guard !missing.isEmpty else { return }
         backfilling = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -607,7 +650,10 @@ private struct HistoryRow: View {
     @State private var missing = false
 
     var body: some View {
-        Button { onPick(item.url) } label: {
+        Button {
+            if item.localVideo != nil { TrimPanel.shared.show(from: item) }
+            else { onPick(item.url) }
+        } label: {
             HStack(spacing: 12) {
                 thumbnail
                 VStack(alignment: .leading, spacing: 3) {
@@ -629,7 +675,7 @@ private struct HistoryRow: View {
                         .font(.callout.weight(.semibold))
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
-                    Text(item.url)
+                    Text(item.localVideo?.file.deletingLastPathComponent().lastPathComponent ?? item.url)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -669,7 +715,7 @@ private struct HistoryRow: View {
                             Image(systemName: "folder").font(.system(size: 10, weight: .semibold))
                         }
                     }
-                    if !item.isPlaylist && ContentView.isCheckable(item.url) {
+                    if !item.isPlaylist && (item.localVideo != nil || ContentView.isCheckable(item.url)) {
                         actionButton(tr("Вырезать фрагмент")) {
                             TrimPanel.shared.show(from: item)
                         } label: {

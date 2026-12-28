@@ -176,9 +176,11 @@ enum DiskAccessSettings {
 struct WindowTitleRow: View {
     let title: String
     var subtitle: String?
+    var centered = false
 
     var body: some View {
         HStack(spacing: 12) {
+            if centered { Spacer(minLength: 0) }
             Image(nsImage: NSApp.applicationIconImage)
                 .resizable()
                 .frame(width: 44, height: 44)
@@ -502,7 +504,11 @@ struct ThinLine: View {
 
 
 enum DestinationPicker {
-    static var recoveryMessage: String { tr("Не получилось сохранить файл. Выбери другую папку.") }
+    static func recoveryMessage(for manager: DownloadManager) -> String {
+        manager.waitingForDisk
+            ? tr("Подключи диск, на котором остался файл. Scorpena сохранит его автоматически")
+            : tr("Не получилось сохранить файл. Выбери другую папку.")
+    }
     static var recoveryButton: String { tr("Выбрать папку") }
 
     static func choose(startingAt folder: URL? = nil) -> URL? {
@@ -517,7 +523,8 @@ enum DestinationPicker {
     }
 
     static func recover(_ manager: DownloadManager) {
-        guard manager.needsFolder, let folder = choose(), manager.needsFolder else { return }
+        guard manager.needsFolder, !manager.waitingForDisk, let folder = choose(),
+              manager.needsFolder, !manager.waitingForDisk else { return }
         manager.savePreparedFile(to: folder)
     }
 }

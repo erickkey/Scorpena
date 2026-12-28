@@ -4,12 +4,12 @@ import AVFoundation
 
 struct ContentView: View {
 
-    @StateObject private var manager = DownloadManager()
+    @ObservedObject var manager: DownloadManager
     @ObservedObject private var queue = DownloadQueue.shared
-    @StateObject private var updateChecker = UpdateChecker()
+    @ObservedObject var updateChecker: UpdateChecker
     @StateObject private var windowFitter = MainWindowFitter()
-    /// «Позже» on the update bar: it stays hidden until the next launch.
-    @State private var updateBarDismissed = false
+    /// «Позже» hides just this version for the rest of the session.
+    @State private var dismissedUpdate: String?
     /// How far the content is pushed down by the update bar (the bar and the gap under it); the GitHub mark moves with it.
     @State private var updateBarShift: CGFloat = 0
     @State private var showAccessHint = false
@@ -41,11 +41,7 @@ struct ContentView: View {
     /// Clipboard state when a link went into the queue — that same link must
     /// not be pasted back into the freshly emptied field.
     @State private var clipboardChangeAtQueue = -1
-    enum ErrorReportStatus: Equatable { case idle, sending, sent, failed }
-    @State private var errorReportStatus: ErrorReportStatus = .idle
-    @AppStorage("unsentDownloadReport") private var pendingReport: String?
-    @AppStorage("lastErrorReportNumber") private var lastErrorReportNumber: Int?
-    @AppStorage("errorReportCounter") private var errorReportCounter = 0
+    @StateObject private var reports = ManualReports()
     @State private var runStartTime: Date?
     @State private var batchStartTime: Date?
     @State private var batchElapsed: TimeInterval = 0
@@ -170,27 +166,20 @@ struct ContentView: View {
         }
         .modifier(MenuWindowOpeners(manager: manager, urlString: $urlString))
         .toolbar {
-            // One toolbar item keeps macOS from regrouping the five actions or spacing them separately.
-            ToolbarItem(placement: .primaryAction) {
-                HStack(spacing: 0) {
-                    toolbarButton("queue", title: tr("Очередь загрузок"), count: queue.pendingCount) {
-                        DownloadsPanel.shared.show(manager: manager, tab: .queue) { picked in urlString = picked }
-                    }
-                    toolbarButton("history", title: tr("История скачиваний")) {
-                        DownloadsPanel.shared.show(manager: manager, tab: .history) { picked in urlString = picked }
-                    }
-                    toolbarButton("scissors", title: tr("Вырезать фрагмент")) {
-                        TrimPanel.shared.show()
-                    }
-                    toolbarButton("settings", title: tr("Дополнительно")) {
-                        AdvancedSettingsPanel.shared.show(manager: manager)
-                    }
-                    toolbarButton(colorScheme == .dark ? "sun" : "moon", title: tr("Светлая / тёмная тема")) {
-                        appearance = (colorScheme == .dark) ? "light" : "dark"
-                    }
+            // Keep the five actions together, with the theme icon aligned above GitHub.
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                ToolbarItem(placement: .primaryAction) {
+                    // Hiding the shared background also removes its 4 pt outer inset.
+                    toolbarButtons.padding(.trailing, 4)
                 }
-                .fixedSize()
+                .sharedBackgroundVisibility(.hidden)
+            } else {
+                ToolbarItem(placement: .primaryAction) { toolbarButtons }
             }
+            #else
+            ToolbarItem(placement: .primaryAction) { toolbarButtons }
+            #endif
         }
         .background(WindowAccessor { window in
             guard windowFitter.window !== window else { return }
@@ -199,9 +188,12 @@ struct ContentView: View {
             window.standardWindowButton(.zoomButton)?.isHidden = true
             window.collectionBehavior.insert(.fullScreenNone)
             applyInitialWindowSize(to: window)
+            MainWindow.shared.attach(window)
         })
         .frame(minWidth: 560, maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear {
+            guard !MainWindow.shared.didStart else { return }
+            MainWindow.shared.didStart = true
             // A specific resolution picked in a past probe (persisted across
             // launches) has no matching option until this video is probed
             // too — reset it so the picker shows "Максимально доступное"
@@ -233,8 +225,8 @@ struct ContentView: View {
             updateChecker.check()
         }
         .onChange(of: manager.progress) { _ in updateDockProgress() }
-        .onChange(of: manager.phase) { phase in
-            if phase == .running && pendingReport == nil { errorReportStatus = .idle }
+        .onReceive(manager.$phase) { phase in
+            if phase == .running { reports.beginDownload() }
         }
         .onChange(of: queue.batchDone) { _ in updateDockProgress() }
         .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
@@ -270,7 +262,7 @@ struct ContentView: View {
                 .buttonStyle(SoftPillStyle(compact: true))
                 .disabled(updateChecker.installState != .idle)
                 Button {
-                    updateBarDismissed = true
+                    dismissedUpdate = updateChecker.latestVersion
                 } label: {
                     Image(systemName: "xmark")
                         .font(.caption.weight(.semibold))
@@ -286,6 +278,27 @@ struct ContentView: View {
             Divider()
         }
         .frame(maxWidth: 560)
+    }
+
+    private var toolbarButtons: some View {
+        HStack(spacing: 0) {
+            toolbarButton("queue", title: tr("Очередь загрузок"), count: queue.pendingCount) {
+                DownloadsPanel.shared.show(manager: manager, tab: .queue) { picked in urlString = picked }
+            }
+            toolbarButton("history", title: tr("История скачиваний")) {
+                DownloadsPanel.shared.show(manager: manager, tab: .history) { picked in urlString = picked }
+            }
+            toolbarButton("scissors", title: tr("Вырезать фрагмент")) {
+                TrimPanel.shared.show()
+            }
+            toolbarButton("settings", title: tr("Дополнительно")) {
+                AdvancedSettingsPanel.shared.show(manager: manager)
+            }
+            toolbarButton(colorScheme == .dark ? "sun" : "moon", title: tr("Светлая / тёмная тема")) {
+                appearance = (colorScheme == .dark) ? "light" : "dark"
+            }
+        }
+        .fixedSize()
     }
 
     private func toolbarButton(_ icon: String, title: String, count: Int = 0,
@@ -315,7 +328,7 @@ struct ContentView: View {
 
     private func mainContent(spacing: CGFloat) -> some View {
         VStack(spacing: 18) {
-            if updateChecker.updateAvailable && !updateBarDismissed {
+            if updateChecker.updateAvailable && dismissedUpdate != updateChecker.latestVersion {
                 updateBar.background(GeometryReader { proxy in
                     Color.clear.preference(key: UpdateBarShiftKey.self, value: proxy.size.height + 18)
                 })
@@ -329,10 +342,10 @@ struct ContentView: View {
             .frame(maxWidth: 560)
             progressSection
                 .frame(maxWidth: 560)
-            if let pendingReport, errorReportStatus != .sending {
+            if let pending = reports.retryable {
                 HStack(spacing: 8) {
                     Text(tr("Не удалось отправить отчёт")).font(.caption)
-                    Button(tr("Повторить")) { sendReport(pendingReport) }
+                    Button(tr("Повторить")) { reports.retry(pending) }
                 }
             }
             if manager.needsFullDiskAccess || showAccessHint { fullDiskAccessBanner }
@@ -479,7 +492,9 @@ struct ContentView: View {
             queue.submit(QueuedDownload(url: saved.url, destination: URL(fileURLWithPath: saved.destination),
                                         maxHeight: saved.maxHeight, audioOnly: saved.audioOnly, stripAudio: saved.stripAudio,
                                         videoFormat: VideoFormat(rawValue: saved.videoFormat) ?? .mp4,
-                                        audioFormat: AudioFormat(rawValue: saved.audioFormat) ?? .mp3, section: saved.section))
+                                        audioFormat: AudioFormat(rawValue: saved.audioFormat) ?? .mp3, section: saved.section,
+                                        resumedFromSaved: true, exactHeight: saved.exactHeight,
+                                        workspaceID: saved.workspaceID, restartID: saved.restartID ?? UUID()))
         } else {
             UnfinishedDownload.clear()
         }
@@ -526,6 +541,7 @@ struct ContentView: View {
     /// Releases with a summary use the success dialog. If there are also
     /// highlights, the summary is a separate closing line below them.
     static let updateSummaries: [String: String] = [
+        "4.0": "Повышена стабильность работы и исправлены ошибки.",
         "3.3": "Повышена стабильность работы и исправлены ошибки.",
         "3.2.7": "Повышена стабильность работы и исправлены ошибки.",
         "3.2.8": "Исправлен критический баг с обновлением.",
@@ -567,6 +583,14 @@ struct ContentView: View {
 
     /// Lines starting with «## » are section headings (Новое / Улучшения / Исправлено), the rest are bullets.
     static let changelog: [String: [String]] = [
+        "4.0": [
+            "**Обрезка видео** с компьютера без интернета.",
+            "**Сохранение нескольких фрагментов** за один раз.",
+            "**Извлечение звука** из видео на Mac в MP3, WAV и M4A.",
+            "**Автоматическая проверка звука** при скачивании видео.",
+            "**Новая иконка** Scorpena.",
+            "И ещё множество полезных улучшений.",
+        ],
         "3.3": [
             "Масштабирование шкалы времени для точной обрезки видео.",
             "Изменение порядка загрузок перетаскиванием.",
@@ -798,7 +822,7 @@ struct ContentView: View {
                     .foregroundStyle(hint?.color ?? .secondary)
                     .opacity(hint == nil ? 0 : 1)
                     .layoutPriority(1)
-                if let playlistStatus { Text(playlistStatus).foregroundStyle(.secondary) }
+                if let playlistStatus { Text(retranslated(playlistStatus) ?? playlistStatus).foregroundStyle(.secondary) }
                 Text(manager.probedTitle.map { "▸ \($0)" } ?? " ")
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -885,11 +909,13 @@ struct ContentView: View {
         if let waiting = queue.running.first(where: { $0.manager.needsFolder }) {
             VStack(alignment: .leading, spacing: 5) {
                 if queue.batchActive { batchProgressSection }
-                Text(DestinationPicker.recoveryMessage)
+                Text(DestinationPicker.recoveryMessage(for: waiting.manager))
                     .font(.caption)
                     .fixedSize(horizontal: false, vertical: true)
-                Button(DestinationPicker.recoveryButton) { DestinationPicker.recover(waiting.manager) }
-                    .buttonStyle(SoftPillStyle(compact: true))
+                if !waiting.manager.waitingForDisk {
+                    Button(DestinationPicker.recoveryButton) { DestinationPicker.recover(waiting.manager) }
+                        .buttonStyle(SoftPillStyle(compact: true))
+                }
             }
         } else if queue.batchActive {
             batchProgressSection
@@ -1007,27 +1033,28 @@ struct ContentView: View {
                 }
                 .font(.caption)
                 HStack(spacing: 8) {
-                    if pendingReport == nil || errorReportStatus == .sending {
-                        Button { reportError(message) } label: {
-                            if errorReportStatus == .sending {
+                    if manager.issue?.restartFromBeginning == true, let id = queue.restartInMainWindow {
+                        Button(tr("Скачать заново")) { queue.retry(id) }.controlSize(.small)
+                    }
+                    if reports.status != .failed {
+                        Button {
+                            reports.submit(message: message, version: Self.appVersionString ?? "?",
+                                           link: manager.isLocalExport ? nil : manager.pendingURL, log: manager.log)
+                        } label: {
+                            if reports.status == .sending {
                                 ProgressView().controlSize(.small)
                             } else {
                                 Text(tr("Сообщить об ошибке"))
                             }
                         }
                         .controlSize(.small)
-                        .disabled(errorReportStatus == .sending || errorReportStatus == .sent)
+                        .disabled(reports.status != .idle)
                     }
 
-                    switch errorReportStatus {
-                    case .idle, .sending:
-                        EmptyView()
-                    case .sent:
-                        Text(trf("Отправлено (обращение №%@). Спасибо!", lastErrorReportNumber.map(String.init) ?? "?"))
+                    if case .sent(let number) = reports.status {
+                        Text(trf("Отправлено (обращение №%@). Спасибо!", String(number)))
                             .font(.caption2)
                             .foregroundStyle(.green)
-                    case .failed:
-                        EmptyView()
                     }
                 }
             }
@@ -1074,34 +1101,7 @@ struct ContentView: View {
 
     private func startDownload(audioOnly: Bool) {
         guard Self.isCheckable(urlString) else { return }
-        if pendingReport == nil { errorReportStatus = .idle }
         showAccessHint = false
-        let link = urlString
-        if let list = PlaylistLink.detect(urlString) {
-            PlaylistFlow.start(list, ytDlp: manager.ytDlpPath,
-                               audioOnly: audioOnly, stripAudio: videoNoAudio,
-                               destination: destinationURL,
-                               hooks: .init(status: { text, isError in
-                                   playlistStatus = text
-                                   if text != nil {
-                                       let shown = text
-                                       DispatchQueue.main.asyncAfter(deadline: .now() + (isError ? 8 : 6)) {
-                                           if playlistStatus == shown && shown != tr("Читаю плейлист…") { playlistStatus = nil }
-                                       }
-                                   }
-                               },
-                                            safariBlocked: { if urlString == link { showAccessHint = true } },
-                                            single: { submitCurrentLink(audioOnly: audioOnly) },
-                                            added: {
-                                   clipboardChangeAtQueue = NSPasteboard.general.changeCount
-                                   urlString = ""
-                               }))
-        } else {
-            submitCurrentLink(audioOnly: audioOnly)
-        }
-    }
-
-    private func submitCurrentLink(audioOnly: Bool) {
         // Before a probe, the UI only shows "Максимально доступное" — honor
         // that rather than a stale specific height picked in a past probe.
         let effectiveMaxHeight = manager.selectedHeight(qualityHeight)
@@ -1110,12 +1110,37 @@ struct ContentView: View {
             destination: destinationURL,
             maxHeight: effectiveMaxHeight,
             audioOnly: audioOnly,
-            stripAudio: videoNoAudio,
+            stripAudio: videoNoAudio && !audioOnly,
             videoFormat: .current,
             audioFormat: .current,
             expectedBytes: manager.expectedSize(height: effectiveMaxHeight, audioOnly: audioOnly, stripAudio: videoNoAudio),
             exactHeight: effectiveMaxHeight != nil)
-        if queue.isActive(url: item.url, audioOnly: audioOnly) {
+        // A playlist lookup and its question can outlive the contents of the field.
+        if let list = PlaylistLink.detect(item.url) {
+            PlaylistFlow.start(list, ytDlp: manager.ytDlpPath, request: item,
+                               hooks: .init(status: { text, isError in
+                                   playlistStatus = text
+                                   if let text, text != tr("Читаю плейлист…") {
+                                       DispatchQueue.main.asyncAfter(deadline: .now() + (isError ? 8 : 6)) {
+                                           if playlistStatus == text { playlistStatus = nil }
+                                       }
+                                   }
+                               }, safariBlocked: {
+                                   if item.matchesInput(urlString) { showAccessHint = true }
+                               }, single: { submit(item) }, added: { clearSubmittedLink(item) }))
+        } else {
+            submit(item)
+        }
+    }
+
+    private func clearSubmittedLink(_ item: QueuedDownload) {
+        guard item.matchesInput(urlString) else { return }
+        clipboardChangeAtQueue = NSPasteboard.general.changeCount
+        urlString = ""
+    }
+
+    private func submit(_ item: QueuedDownload) {
+        if queue.isActive(url: item.url, audioOnly: item.audioOnly) {
             playlistStatus = tr("Эта ссылка уже скачивается или стоит в очереди")
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { playlistStatus = nil }
             return
@@ -1124,47 +1149,7 @@ struct ContentView: View {
         queue.submitUnlessDownloaded(item) {
             // Behind another download: the link has gone to the queue, so the field
             // is free for the next one.
-            if wasBusy {
-                clipboardChangeAtQueue = NSPasteboard.general.changeCount
-                urlString = ""
-            }
-        }
-    }
-
-    /// Sends a self-contained error report straight to the developer's
-    /// Telegram via the Bot API — no Telegram needed on the sender's side.
-    private func reportError(_ message: String) {
-        if let pendingReport { sendReport(pendingReport); return }
-        errorReportCounter += 1
-        let reportNumber = errorReportCounter
-        lastErrorReportNumber = reportNumber
-
-        let version = Self.appVersionString ?? "?"
-        // Telegram caps message length at 4096 characters — keep the log
-        // tail well under that along with the rest of the report.
-        let logTail = String(manager.log.suffix(3000))
-        let report = """
-        Обращение №\(reportNumber) — Scorpena \(version), ошибка при скачивании
-
-        Ссылка: \(manager.pendingURL)
-        Сообщение: \(message)
-
-        Журнал:
-        \(logTail.isEmpty ? "(пусто)" : logTail)
-        """
-
-        pendingReport = report
-        sendReport(report)
-    }
-
-    private func sendReport(_ report: String) {
-        errorReportStatus = .sending
-        DiagnosticReporter.sendMessage(report) { ok in
-            DispatchQueue.main.async {
-                guard pendingReport == report else { return }
-                errorReportStatus = ok ? .sent : .failed
-                if ok { pendingReport = nil }
-            }
+            if wasBusy { clearSubmittedLink(item) }
         }
     }
 
@@ -1185,6 +1170,41 @@ private struct UpdateBarShiftKey: PreferenceKey {
 private struct ContentHeightKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+/// A manual open can arrive before SwiftUI has handed us its window, or after
+/// the window was closed while another panel kept the application alive.
+@MainActor
+final class MainWindow {
+    static let id = "main"
+    static let shared = MainWindow()
+    var didStart = false
+    private(set) weak var window: NSWindow?
+    var openWindow: OpenWindowAction?
+    private var pending = false
+
+    func attach(_ window: NSWindow) {
+        self.window = window
+        if UpdatePanel.shared.phase.blocksUserExit {
+            window.standardWindowButton(.closeButton)?.isEnabled = false
+        }
+        if pending { show() }
+    }
+
+    func show() {
+        guard let window else {
+            if !pending {
+                pending = true
+                openWindow?(id: Self.id)
+            }
+            return
+        }
+        pending = false
+        if NSApp.isHidden { NSApp.unhide(nil) }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
 }
 
 /// Hands the NSWindow that hosts a SwiftUI view to the caller.
@@ -1501,7 +1521,7 @@ struct AdvancedSettingsView: View {
 
     private var notificationsBlock: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(tr("Уведомления")).font(.callout.bold())
+            sectionHeading(tr("Уведомления"))
             // ticked = the sound plays (the stored flags say "muted", so they are inverted here)
             switchRow(tr("Звук уведомления о скачивании"), isOn: Binding(get: { !muteChime }, set: { muteChime = !$0 }))
             HStack(spacing: 10) {
@@ -1540,7 +1560,7 @@ struct AdvancedSettingsView: View {
 
     private var speedBlock: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(tr("Скорость скачивания")).font(.callout.bold())
+            sectionHeading(tr("Скорость скачивания"))
             HStack(spacing: 12) {
                 Slider(value: Binding(get: { Double(speedStep) },
                                       set: { speedStep = Int($0.rounded()) }),
@@ -1565,7 +1585,7 @@ struct AdvancedSettingsView: View {
 
     private var cleanupBlock: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(tr("Напоминание об очистке")).font(.callout.bold())
+            sectionHeading(tr("Напоминание об очистке"))
             HStack(spacing: 0) {
                 PillSegments(options: Cleanup.Reminder.allCases.map { ($0.rawValue, $0.title) }, selected: cleanupReminder) {
                     cleanupReminder = $0
@@ -1582,7 +1602,7 @@ struct AdvancedSettingsView: View {
                 .fixedSize()
             }
             if let cleanupNote {
-                Text(cleanupNote).font(.caption).foregroundStyle(.secondary)
+                Text(retranslated(cleanupNote) ?? cleanupNote).font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -1590,7 +1610,7 @@ struct AdvancedSettingsView: View {
     /// One block for everything that updates: the app itself, and the downloader inside it.
     private var updatesBlock: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(tr("Обновления")).font(.callout.bold())
+            sectionHeading(tr("Обновления"))
             if let updateChecker {
                 Text(tr("Обновление программы")).font(.subheadline.weight(.medium))
                 AppUpdateBlock(checker: updateChecker)
@@ -1630,7 +1650,7 @@ struct AdvancedSettingsView: View {
                 }
             }
             if let status = manager.toolUpdateCheckStatus {
-                Text(status)
+                Text(retranslated(status) ?? status)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -1639,7 +1659,7 @@ struct AdvancedSettingsView: View {
 
     private var diagnosticsBlock: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(tr("Отчёты о сбоях")).font(.callout.bold())
+            sectionHeading(tr("Отчёты о сбоях"))
             switchRow(tr("Отправлять разработчику отчёты о сбоях"), isOn: $sendDiagnostics)
                 .onChange(of: sendDiagnostics) { _ in DiagnosticReporter.resumeDelivery() }
         }
@@ -1647,7 +1667,7 @@ struct AdvancedSettingsView: View {
 
     private var languageBlock: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(tr("Язык")).font(.callout.bold())
+            sectionHeading(tr("Язык"))
             PillSegments(options: AppLanguage.allCases.map { ($0.rawValue, $0.flag + " " + $0.displayName) },
                          selected: languageSettings.language.rawValue) { picked in
                 if let language = AppLanguage(rawValue: picked) { languageSettings.language = language }
@@ -1792,7 +1812,7 @@ struct LanguagePickerView: View {
                 UserDefaults.standard.set(languageSettings.language.rawValue, forKey: languageDefaultsKey)
                 onClose()
             } label: {
-                Text(tr("Продолжить")).frame(width: 150)
+                Text(languageSettings.pickerContinueTitle).frame(width: 150)
             }
             .buttonStyle(PrimaryPillStyle())
             .keyboardShortcut(.defaultAction)
@@ -1841,13 +1861,12 @@ struct ReleaseNotesBody: View {
             let items = ContentView.changelogItems(for: version)
             ForEach(Array(items.enumerated()), id: \.offset) { index, item in
                 if item.hasPrefix("## ") {
-                    Text(tr(String(item.dropFirst(3))))
-                        .font(.callout.weight(.semibold))
+                    infoHeading(tr(String(item.dropFirst(3))))
                         .padding(.top, index == 0 ? 0 : 4)
                 } else {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text("•").foregroundStyle(.secondary)
-                        boldMarkdown(tr(item)).font(.callout).fixedSize(horizontal: false, vertical: true)
+                        Text(plainInfoItem(item)).font(.callout).fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 if ContentView.changelogDividerAfter[version] == index + 1 {
@@ -1865,14 +1884,16 @@ struct ReleaseNotesBody: View {
     }
 }
 
-/// The list of changes in a card, and the highlighted call to action under it.
+/// The manually opened list keeps its text left-aligned in a centered column.
 private struct WhatsNewList: View {
     @ObservedObject private var languageSettings = LanguageSettings.shared
     let version: String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            ReleaseNotesBody(version: version).card()
+            ReleaseNotesBody(version: version)
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .center)
 
             if let callout = ContentView.changelogCallouts[version] {
                 HStack(spacing: 12) {
@@ -1922,7 +1943,7 @@ struct WhatsNewView: View {
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity))
         }
-        return AnyView(WindowTitleRow(title: trf("Список изменений (v.%@)", version)))
+        return AnyView(WindowTitleRow(title: trf("Список изменений (v.%@)", version), centered: true))
     }
 
     static let windowWidth: CGFloat = 540
@@ -1983,36 +2004,74 @@ struct InfoScaffold<Content: View>: View {
     }
 }
 
-/// A text where **words between double stars** are bold (the first words of a list item).
-func boldMarkdown(_ text: String) -> Text {
-    if let attributed = try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
-        return Text(attributed)
-    }
-    return Text(text.replacingOccurrences(of: "**", with: ""))
+private func sectionHeading(_ title: String) -> some View {
+    Text(title).font(.system(size: 15, weight: .bold))
+}
+
+private func infoHeading(_ title: String) -> some View {
+    sectionHeading(title.uppercased())
 }
 
 /// Bulleted "heading + items" block, shared by both windows.
-func infoSection(_ title: String, _ items: [String]) -> some View {
+private func infoSection(_ title: String, _ items: [String]) -> some View {
     VStack(alignment: .leading, spacing: 8) {
-        Text(title).font(.callout.bold())
+        infoHeading(title)
         ForEach(items, id: \.self) { item in
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("•").foregroundStyle(.secondary)
                 if item.contains("⚙") {
                     TextWithGear(text: item, action: { AdvancedSettingsPanel.shared.show() })
                 } else {
-                    boldMarkdown(item).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    Text(item).font(.callout).fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
     }
-    .card()
 }
 
 /// Где можно поддержать автора (tips.tips). Открывается в браузере, программа ничего не передаёт.
 enum DonateLink {
     static let url = URL(string: "https://tips.tips/000490838")!
     static func open() { NSWorkspace.shared.open(url) }
+}
+
+enum AboutContent {
+    static let introduction = "Scorpena — бесплатная программа для Mac. Скачивание видео и звука с YouTube, VK Видео, Instagram, TikTok, Vimeo и более 1000 других сайтов. Обрезка видео по ссылке и с компьютера."
+    static let sections: [(title: String, items: [String])] = [
+        ("Скачивание", [
+            "**Скачивание видео** в MP4, MOV, WebM и MKV.",
+            "**Извлечение звука** в MP3, WAV и M4A.",
+            "**Выбор качества** перед скачиванием.",
+            "**Оценка размера файла** до начала скачивания.",
+            "**Скачивание плейлистов** в отдельную папку.",
+            "**Автоматическая проверка звука** при скачивании видео.",
+        ]),
+        ("Обрезка видео", [
+            "**Обрезка видео** по ссылке и с компьютера.",
+            "**Работа без интернета** с видео на Mac.",
+            "**Точная обрезка** с масштабированием шкалы времени и покадровой навигацией.",
+            "**Предпросмотр фрагментов** с зацикленным воспроизведением.",
+            "**Сохранение нескольких фрагментов** за один раз.",
+            "**Горячие клавиши** для управления воспроизведением и обрезкой.",
+        ]),
+        ("Управление загрузками", [
+            "**Очередь загрузок.** Одновременно скачиваются до трёх видео. Остальные начинают скачиваться автоматически по мере завершения предыдущих загрузок.",
+            "**Пауза и изменение порядка** загрузок.",
+            "**Ограничение скорости** скачивания.",
+            "**История загрузок** с поиском и повторным открытием видео для обрезки.",
+            "**Очистка** истории, предпросмотров и недокачанных файлов.",
+        ]),
+        ("Программа", [
+            "**Оформление** в светлой и тёмной темах.",
+            "**Пять языков** интерфейса.",
+            "**Обновление программы** одной кнопкой.",
+            "**Совместимость** с Mac на Intel и Apple Silicon, macOS 13 и новее.",
+        ]),
+        ("Ограничения", [
+            "**Защищённый контент.** Скачивание видео с защитой от копирования (DRM) невозможно.",
+            "**Прямые трансляции.** Скачивание доступно после публикации записи эфира.",
+        ]),
+    ]
 }
 
 struct AboutView: View {
@@ -2057,32 +2116,14 @@ struct AboutView: View {
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                Text(tr("Скопируй ссылку и нажми «Скачать»"))
-                    .font(.callout.weight(.semibold).italic())
-                    .foregroundColor(.accentColor)
-                Text(tr("Программа для Mac: скачивание видео и звука с YouTube, VK, Instagram, TikTok, Vimeo и ещё более 1000 сайтов, а также вырезание фрагментов, очередь, плейлисты, история и другие инструменты для загрузок."))
+                Text(tr(AboutContent.introduction))
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
-                infoSection(tr("Возможности"), [
-                    "**Загрузка:** видео (MP4, MOV, WebM, MKV) и звук (MP3, WAV, M4A)",
-                    "**Качество и размер:** перед скачиванием видно, какое качество есть и сколько будет весить файл",
-                    "**Фрагменты:** можно скачать не всё видео, а только нужный кусок",
-                    "**Очередь:** до 3 видео скачиваются одновременно, остальные запускаются автоматически по мере завершения предыдущих",
-                    "**Плейлисты:** скачивание плейлистов",
-                    "**История:** список скачанного, откуда файл открывается в один клик",
-                    "**Докачка:** если закрыть программу или пропал интернет, скачивание продолжится",
-                    "**Скорость:** ограничение скорости скачивания",
-                    "**Ссылка:** скопированная ссылка вставляется в поле сама",
-                    "**Оформление:** светлая и тёмная тема, пять языков",
-                    "**Обновление:** новая версия ставится одной кнопкой",
-                    "**Совместимость:** любой Mac (Intel и Apple Silicon), macOS 13 и новее",
-                ].map(tr))
-
-                infoSection(tr("Ограничения"), [
-                    "**Защищённый контент:** Netflix, Disney+, Prime Video, Apple TV+, Кинопоиск, ivi, Okko и другие сервисы с DRM скачать нельзя: они шифруют видео от копирования",
-                    "**Прямые трансляции:** можно записать только уже закончившиеся эфиры",
-                ].map(tr))
+                ForEach(AboutContent.sections, id: \.title) { section in
+                    infoSection(tr(section.title), section.items.map(plainInfoItem))
+                }
 
                 VStack(alignment: .leading, spacing: 10) {
                     Text(tr("Программа бесплатная. Если она тебе пригодилась, можно поддержать её развитие."))
@@ -2102,8 +2143,7 @@ struct AboutView: View {
 struct FeedbackView: View {
     var onClose: () -> Void
 
-    /// Resets every time this opens — name/contact are worth remembering
-    /// between messages, the message itself isn't.
+    /// Keep the draft until delivery is confirmed.
     @AppStorage("feedbackDraft") private var message = ""
     @AppStorage("feedbackName") private var name = ""
     @AppStorage("feedbackContact") private var contact = ""
@@ -2159,7 +2199,7 @@ struct FeedbackView: View {
                         if left > 0 { Text(trf("Подожди ещё %d с перед следующим сообщением.", left)).foregroundStyle(.secondary) }
                     }
                 } else if let cooldownNotice {
-                    Text(cooldownNotice).foregroundStyle(.secondary)
+                    Text(retranslated(cooldownNotice) ?? cooldownNotice).foregroundStyle(.secondary)
                 } else if sentNotice {
                     Text(tr("Обращение отправлено")).foregroundStyle(.green)
                 } else {
@@ -2202,11 +2242,11 @@ struct FeedbackView: View {
         let fullText = "\(header)\n\n\(text)"
 
         sendingFeedback = true
-        DiagnosticReporter.sendMessage(fullText) { ok in
+        DiagnosticReporter.sendFeedback(fullText) { result in
             DispatchQueue.main.async {
                 sendingFeedback = false
-                guard ok else {
-                    cooldownNotice = tr("Не удалось отправить сообщение. Попробуй ещё раз.")
+                if let notice = result.notice {
+                    cooldownNotice = notice
                     return
                 }
                 lastSendTime = Date().timeIntervalSince1970
@@ -2230,10 +2270,9 @@ struct LegalView: View {
         InfoScaffold(width: 520, height: 640, title: tr("Правовая информация"), closeTitle: tr("Понятно"), onClose: onClose) {
             VStack(alignment: .leading, spacing: 14) {
                 Text(tr("Это не юридическая консультация, а общие ориентиры. Законы отличаются в разных странах, поэтому перед использованием программы проверь, что допускает закон в твоей стране. Если сомневаешься, консультируйся с юристом."))
-                    .font(.callout)
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 12).fill(Color.secondary.opacity(0.12)))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 VStack(alignment: .leading, spacing: 10) {
                     para("Сама программа легальна.", "Внутри открытый движок yt-dlp. Scorpena – video downloader просто удобная оболочка над ним. Она не взламывает сайты: берёт те же потоки, что сайт и так отдаёт браузеру.")
@@ -2244,33 +2283,174 @@ struct LegalView: View {
 
                     para("Нельзя:", "обходить платную подписку и DRM (Netflix, Disney+, Prime Video, Apple TV+, Кинопоиск и т.д.): программа этого и не умеет.")
                 }
-                .card()
-
                 infoSection(tr("Ответственность"), [
                     "Автор не отвечает за то, какие видео и с каких сайтов ты скачиваешь, и за соблюдение тобой законов, авторских прав и правил этих сайтов.",
                     "Автор не отвечает за любой вред: потерю или повреждение файлов, сбои в работе, блокировку твоих аккаунтов, претензии правообладателей или сайтов.",
                     "Автор не гарантирует, что программа работает, работает правильно или продолжит работать в будущем.",
                 ].map(tr))
 
-                para("Отчёты о сбоях.", "При сбое Scorpena может отправить разработчику отчёт. Отчёты можно отключить в разделе «Дополнительно».")
-                    .card()
+                VStack(alignment: .leading, spacing: 8) {
+                    infoHeading(tr("Отчёты о сбоях"))
+                    Text(tr("При сбое Scorpena может отправить разработчику отчёт. Отчёты можно отключить в разделе «Дополнительно»."))
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
                 Text(tr("Программа распространяется бесплатно, в текущем виде, без каких-либо гарантий. Скачивая что-либо через программу, ты действуешь на свой страх и риск и полностью принимаешь ответственность на себя."))
-                    .font(.callout)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 4)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 
     private func para(_ lead: String, _ rest: String) -> some View {
-        (Text(tr(lead)).bold() + Text(" " + tr(rest)))
+        Text(tr(lead) + " " + tr(rest))
             .font(.callout)
             .fixedSize(horizontal: false, vertical: true)
     }
 }
 
+/// A delivery confirmation belongs to the failure that created the report.
+/// Other failed submissions remain available for an explicit retry, even after relaunch.
+@MainActor
+final class ManualReports: ObservableObject {
+    enum Status: Equatable { case idle, sending, failed, sent(Int) }
+
+    private let defaults: UserDefaults
+    private let deliver: (String, @escaping (Bool) -> Void) -> Void
+    private let pendingKey = "unsentDownloadReports"
+    @Published private var pending: [String]
+    @Published private var sending = Set<String>()
+    @Published private var current: (number: Int, report: String)?
+
+    init(defaults: UserDefaults = .standard,
+         deliver: @escaping (String, @escaping (Bool) -> Void) -> Void = DiagnosticReporter.sendMessage) {
+        self.defaults = defaults
+        self.deliver = deliver
+        var saved = defaults.stringArray(forKey: pendingKey) ?? []
+        if let legacy = defaults.string(forKey: "unsentDownloadReport") {
+            if !saved.contains(legacy) { saved.append(legacy) }
+            defaults.set(saved, forKey: pendingKey)
+            defaults.removeObject(forKey: "unsentDownloadReport")
+        }
+        pending = saved
+    }
+
+    var status: Status {
+        guard let current else { return .idle }
+        if sending.contains(current.report) { return .sending }
+        return pending.contains(current.report) ? .failed : .sent(current.number)
+    }
+
+    var retryable: String? {
+        if let current, status == .failed { return current.report }
+        return pending.first { !sending.contains($0) }
+    }
+
+    func beginDownload() {
+        if current != nil { current = nil }
+    }
+
+    func submit(message: String, version: String, link: String?, log: String) {
+        guard current == nil else { return }
+        let number = defaults.integer(forKey: "errorReportCounter") + 1
+        defaults.set(number, forKey: "errorReportCounter")
+        let tail = link == nil ? "" : String(log.suffix(3000))
+        let report = Self.fit("""
+        Обращение №\(number) — Scorpena \(version), ошибка при скачивании
+
+        Ссылка: \(link ?? "—")
+        Сообщение: \(message)
+
+        Журнал:
+        \(tail.isEmpty ? "(пусто)" : tail)
+        """)
+        current = (number, report)
+        pending.append(report)
+        defaults.set(pending, forKey: pendingKey)
+        retry(report)
+    }
+
+    func retry(_ report: String) {
+        guard pending.contains(report), sending.insert(report).inserted else { return }
+        deliver(Self.fit(report)) { [weak self] ok in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if ok {
+                    self.pending.removeAll { $0 == report }
+                    self.defaults.set(self.pending, forKey: self.pendingKey)
+                }
+                self.sending.remove(report)
+            }
+        }
+    }
+
+    /// Keep the link and error, then the end of the log, within Telegram's limit.
+    /// Older reports may already be oversized when loaded from disk.
+    private static func fit(_ text: String) -> String {
+        let limit = 4096
+        guard text.utf16.count > limit else { return text }
+        let header = text.range(of: "\nЖурнал:\n").map { text[..<$0.upperBound].utf16.count } ?? 0
+        let reserved = min(max(header, 256), limit - 128)
+        var prefix = "", suffix = ""
+        for character in text {
+            guard prefix.utf16.count + character.utf16.count <= reserved else { break }
+            prefix.append(character)
+        }
+        let rest = limit - prefix.utf16.count - 1
+        for character in text.reversed() {
+            guard suffix.utf16.count + character.utf16.count <= rest else { break }
+            suffix.append(character)
+        }
+        return prefix + "…" + String(suffix.reversed())
+    }
+}
+
 // MARK: - Update checker
+
+/// Only the most recently requested check can change the result on screen.
+struct AppVersionCheck {
+    enum Result: Equatable { case unknown, current, available(String), offline, failed }
+    private(set) var result: Result = .unknown
+    private var request: UUID?
+
+    var newVersion: String? {
+        if case .available(let version) = result { return version }
+        return nil
+    }
+
+    mutating func begin() -> UUID {
+        let id = UUID()
+        request = id
+        return id
+    }
+
+    mutating func finish(_ id: UUID, current: String, data: Data? = nil, status: Int? = nil, error: Error? = nil) {
+        guard id == request else { return }
+        request = nil
+        guard error == nil, status == 200, let data,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let version = json["version"] as? String,
+              version.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({ part in
+                  !part.isEmpty && part.allSatisfy { $0.isASCII && $0.isNumber } && Int(part) != nil
+              }) else {
+            result = (error as? URLError)?.code == .notConnectedToInternet ? .offline : .failed
+            return
+        }
+        result = UpdateChecker.isNewer(version, than: current) ? .available(version) : .current
+    }
+
+    func status(_ current: String) -> String {
+        let version = trf("Версия %@.", current)
+        switch result {
+        case .current: return trf("Версия %@. У тебя последняя.", current)
+        case .offline: return version + " " + tr("Нет подключения к интернету.")
+        case .failed: return version + " " + tr("Не получилось проверить обновление")
+        default: return version
+        }
+    }
+}
 
 /// Fetches a tiny JSON file from GitHub on launch and compares its "version"
 /// to this build's own version. No auto-download — just points at the
@@ -2279,10 +2459,9 @@ struct LegalView: View {
 final class UpdateChecker: ObservableObject {
     enum InstallState: Equatable { case idle, installing }
 
-    @Published private(set) var updateAvailable = false
-    /// True once the server has really answered: «you have the latest» is only said after that.
-    @Published private(set) var checkSucceeded = false
-    @Published private(set) var latestVersion: String?
+    @Published private(set) var versionCheck = AppVersionCheck()
+    var latestVersion: String? { versionCheck.newVersion }
+    var updateAvailable: Bool { latestVersion != nil }
     @Published private(set) var installState: InstallState = .idle
 
     /// Set at launch when this run is the result of an in-app update: shown
@@ -2296,15 +2475,49 @@ final class UpdateChecker: ObservableObject {
     private(set) static var quittingForUpdate = false
     private static let pendingUpdateKey = "pendingAppUpdateVersion"
 
+    // Keep the marker until probation succeeds. A crash here must leave even
+    // a 3.3 installer enough information to tell the user about a rollback.
+    static func resolvePending(_ target: String, defaults: UserDefaults = .standard) {
+        guard defaults.string(forKey: pendingUpdateKey) == target else { return }
+        defaults.removeObject(forKey: pendingUpdateKey)
+        defaults.synchronize()
+    }
+
+    static func pendingTarget(current: String, defaults: UserDefaults = .standard) -> String? {
+        guard let target = defaults.string(forKey: pendingUpdateKey) else { return nil }
+        if current != target { resolvePending(target, defaults: defaults) }
+        return target
+    }
+
     init() {
-        let defaults = UserDefaults.standard
-        guard let target = defaults.string(forKey: Self.pendingUpdateKey) else { return }
-        defaults.removeObject(forKey: Self.pendingUpdateKey)
+        Task.detached(priority: .utility) {
+            try? await Task.sleep(for: .seconds(12), clock: .suspending)
+            AppInstaller.recoverInterruptedInstall(of: AppInstaller.currentAppURL)
+        }
         let current = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "?"
-        launchResult = current == target ? .finished(current) : .rolledBack
-        if current != target {
+        guard let target = Self.pendingTarget(current: current) else { return }
+        guard current == target else {
+            launchResult = .rolledBack
             DiagnosticReporter.report(.appUpdateRolledBack,
                                       details: "Ставили версию \(target), запущена \(current).")
+            return
+        }
+        // Protect the relaunched app even before SwiftUI presents its first window.
+        installState = .installing
+        launchResult = .finishing
+        UpdatePanel.shared.update(.finishing)
+        Task {
+            let ready = await AppInstaller.waitForReplacement(of: AppInstaller.currentAppURL)
+            if ready { Self.resolvePending(target) }
+            let result: UpdatePanel.Phase = ready ? .finished(current) : .failed(AppInstaller.failureTitle)
+            installState = .idle
+            // A background launch may not have presented the panel yet.
+            if launchResult != nil { launchResult = result }
+            UpdatePanel.shared.update(result)
+            if !ready {
+                DiagnosticReporter.report(.appUpdateFailed, details: "Подтверждение запуска \(current) · тайм-аут")
+            }
+            check()
         }
     }
 
@@ -2319,6 +2532,8 @@ final class UpdateChecker: ObservableObject {
     }
 
     func check() {
+        guard installState == .idle else { return }
+        let checkID = versionCheck.begin()
         _ = Self.startupCleanup
         let currentVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0"
         Task {
@@ -2330,15 +2545,11 @@ final class UpdateChecker: ObservableObject {
             comps.queryItems = [URLQueryItem(name: "t", value: String(Int(Date().timeIntervalSince1970)))]
             var request = URLRequest(url: comps.url!)
             request.cachePolicy = .reloadIgnoringLocalCacheData
-            guard let (data, _) = try? await URLSession.shared.data(for: request),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let remote = json["version"] as? String
-            else { return }
-
-            self.checkSucceeded = true
-            if Self.isNewer(remote, than: currentVersion) {
-                self.latestVersion = remote
-                self.updateAvailable = true
+            do {
+                let (data, response) = try await URLSession.shared.data(for: request)
+                versionCheck.finish(checkID, current: currentVersion, data: data, status: (response as? HTTPURLResponse)?.statusCode)
+            } catch {
+                versionCheck.finish(checkID, current: currentVersion, error: error)
             }
         }
     }
@@ -2369,6 +2580,11 @@ final class UpdateChecker: ObservableObject {
     private func beginInstall(version: String) {
         guard installState == .idle else { return }
         let panel = UpdatePanel.shared
+        guard version == latestVersion else {
+            panel.close()
+            if updateAvailable { startUpdate() }
+            return
+        }
         guard !DownloadQueue.shared.hasRunningDownloads else {
             panel.show(.downloadRunning)
             return
@@ -2379,27 +2595,32 @@ final class UpdateChecker: ObservableObject {
         panel.show(.downloading(0))
         Task {
             await Self.startupCleanup.value
+            var stage = "Подготовка обновления"
             do {
-                try AppInstaller.ensureDiskSpace()
-                let dmg = try await AppInstaller.download(from: AppInstaller.downloadURL) { fraction in
-                    Task { @MainActor in
-                        if case .downloading = panel.phase { panel.update(.downloading(fraction)) }
+                let staged = try await AppInstaller.withDownloadRecovery { @MainActor in
+                    panel.update(.downloading(0))
+                    let dmg = try await AppInstaller.download(from: AppInstaller.downloadURL) { fraction in
+                        Task { @MainActor in
+                            if case .downloading = panel.phase { panel.update(.downloading(fraction)) }
+                        }
                     }
+                    panel.update(.verifying)
+                    return try await Task.detached(priority: .userInitiated) {
+                        try AppInstaller.prepare(dmg: dmg, currentVersion: currentVersion)
+                    }.value
                 }
-                panel.update(.verifying)
-                let staged = try await Task.detached(priority: .userInitiated) {
-                    try AppInstaller.prepare(dmg: dmg, currentVersion: currentVersion)
-                }.value
                 guard !DownloadQueue.shared.hasRunningDownloads else {
                     installState = .idle
                     panel.show(.downloadRunning)
                     return
                 }
+                stage = "Сохранение очереди"
                 try DownloadQueue.shared.persistQueue()
                 panel.update(.installing)
                 let stagedVersion = Bundle(url: staged.file)?.infoDictionary?["CFBundleShortVersionString"] as? String
                 UserDefaults.standard.set(stagedVersion ?? version, forKey: Self.pendingUpdateKey)
                 UserDefaults.standard.synchronize()
+                stage = "Запуск установщика"
                 try AppInstaller.launchInstaller(staged: staged)
                 Self.quittingForUpdate = true
                 NSApp.terminate(nil)
@@ -2407,9 +2628,8 @@ final class UpdateChecker: ObservableObject {
                 self.installState = .idle
                 UserDefaults.standard.removeObject(forKey: Self.pendingUpdateKey)
                 panel.update(.failed(AppInstaller.friendlyMessage(for: error)))
-                let ns = error as NSError
                 DiagnosticReporter.report(.appUpdateFailed, details:
-                    "Обновление \(currentVersion) → \(version)\n\(AppInstaller.friendlyMessage(for: error))\n(\(ns.domain) \(ns.code))")
+                    "Обновление \(currentVersion) → \(version)\n\(stage)\n\(AppInstaller.diagnostic(for: error))")
             }
         }
     }
@@ -2477,7 +2697,7 @@ struct AppUpdateBlock: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    Text(checker.checkSucceeded ? trf("Версия %@. У тебя последняя.", current) : trf("Версия %@.", current))
+                    Text(checker.versionCheck.status(current))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

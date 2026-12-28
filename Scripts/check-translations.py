@@ -35,7 +35,7 @@ for name, pairs in tables.items():
 
 # every text used by the code has an English translation
 code = "\n".join(open(f, encoding="utf-8").read() for f in glob.glob(os.path.join(SRC, "*.swift"))
-                 if not f.endswith(("Localization.swift", "TranslationsMore.swift")))
+                 if os.path.basename(f) not in {"Localization.swift", "TranslationsMore.swift", "Secrets.swift"})
 used = {m.group(1) for m in re.finditer(r'\btrf?\(\s*"((?:[^"\\]|\\.)*)"', code)}
 english = {k for k, _ in tables["en"]}
 for u in sorted(used):

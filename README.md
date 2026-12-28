@@ -1,61 +1,139 @@
-<p align="center"><img src="docs/images/banner-en.png" alt="Scorpena – video downloader"></p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/banner-en.png">
+  <img src="docs/images/banner-light-en.png" width="100%" alt="Scorpena for Mac. The download queue, main window and clip editor">
+</picture>
 
-[**English**](README.md) · [Русский](docs/README.ru.md)
+<p align="center">
+  <strong><a href="https://github.com/erickkey/Scorpena/releases/latest/download/Scorpena.dmg">Download Scorpena</a></strong> · <a href="#installation">Install</a> · <a href="docs/README.ru.md">Русский</a>
+  <br>
+  <sub>Free　·　macOS 13 or later　·　Apple Silicon and Intel</sub>
+</p>
 
+**Scorpena** downloads video and audio from YouTube, VK Video, Dzen, Vimeo, Instagram, TikTok and other sites. Already have the video on your Mac? Drag it into **Cut a clip**. You can trim local files and extract audio offline.
 
-Scorpena is a free program for macOS. Just paste a link to a video, and the program saves it to the Mac in the chosen format and quality. YouTube, VK, Instagram, TikTok, Vimeo and more than 1000 other sites are supported.
+## Download a video
 
-**[Download Scorpena.dmg](https://github.com/erickkey/Scorpena/releases/latest/download/Scorpena.dmg)**
+Copy the link and open Scorpena. The link appears automatically. Scorpena selects the highest available resolution. To save space, open **Choose quality** and compare the estimated file sizes.
 
-## Features
+| What you want | What to select |
+| --- | --- |
+| Video with sound | MP4, MOV, WebM or MKV |
+| Silent video | Check **no audio** next to the quality setting |
+| Audio only | MP3, WAV or M4A |
 
-**Downloading.** Video (MP4, MOV, WebM, MKV) and audio (MP3, WAV, M4A). Before downloading, the available qualities and the file size are shown. A copied link is pasted into the field automatically.
+Click **Download**. When you download a video with sound, Scorpena checks the audio track and warns you if the sound cuts out or is missing entirely.
 
-**Clip cutting.** Keyboard navigation is available. Video preview, start and end marks, downloading only the chosen part. The time can be entered by hand.
+## Save several clips at once
 
-**Queue and playlists.** Up to three videos download at the same time, the others start automatically. The queue can be paused and is saved when the program closes. Playlists are downloaded into a separate folder.
+Save a joke from a stand-up set, a moment from a podcast or interview, a line for a meme, or your favorite song from a concert. If you want several clips from the same video, mark them all on one timeline. Scorpena saves each as a separate file.
 
-**History.** A list of downloaded files with their length and download time. Any file opens in one click. If a file has already been downloaded, the program says so. Old history and unfinished files can be cleaned up on a reminder and by hand.
+1. Open **Cut a clip**. Paste a link or drag in a video from your Mac.
+2. Press <kbd>I</kbd> where you want the clip to start and <kbd>O</kbd> where it ends. You can also click **Start here** and **End here**.
+3. Click **Preview the clip** to watch it on a loop. Zoom in on the timeline and drag the markers to fine-tune the cut.
+4. Click **+** to add another clip and set its start and end points. Click a number below the video to switch between clips.
+5. Choose a format and click the button in the bottom right. It shows how many clips you’ll save.
 
-**Reliability.** Resuming after the program is closed or the connection is lost. A download speed limit. Updating the program with one button.
+**Just need the audio?** Choose MP3, WAV or M4A. A 5 ms fade at each end of the clip helps prevent clicks. To extract audio from the entire recording, leave the original start and end markers in place.
 
-**Appearance.** Light and dark theme. Five interface languages: Russian, English, Chinese, Hindi, Spanish.
+<details>
+<summary><strong>Keyboard shortcuts for trimming</strong></summary>
 
-**Compatibility.** Any Mac (Intel and Apple Silicon), macOS 13 and newer.
+If you have several clips, changing the start or end point affects only the selected clip.
 
-**And much more.**
+| Keys | Action |
+| --- | --- |
+| <kbd>Space</kbd> | Play or pause |
+| <kbd>I</kbd> and <kbd>O</kbd> | Set the start and end points |
+| <kbd>←</kbd> and <kbd>→</kbd> | Skip back or forward 5 seconds |
+| <kbd>⇧</kbd> + <kbd>←</kbd> or <kbd>→</kbd> | Skip back or forward 1 second |
+| <kbd>,</kbd> and <kbd>.</kbd> | Step back or forward one frame |
+| <kbd>0</kbd> … <kbd>9</kbd> | Jump through the video in 10% steps. Press <kbd>5</kbd> to jump halfway |
+| <kbd>⌘</kbd> + <kbd>Z</kbd> | Undo a change to the markers |
+| <kbd>⌫</kbd> | Remove the selected clip when there’s more than one |
 
-## Limitations
+</details>
 
-**Protected content.** Netflix, Disney+, Prime Video, Apple TV+, Kinopoisk, ivi, Okko and other DRM services cannot be downloaded: their video is encrypted against copying.
+## Queue and history
 
-**Live streams.** Only finished broadcasts are recorded.
+**Queue.** Scorpena downloads up to three videos at once. As soon as one finishes, the next starts. Drag a video up the queue to download it sooner. You can pause downloads, quit Scorpena and resume them when you come back.
+
+**Playlists.** Save one video or download the whole playlist to a separate folder. Choose the best quality for each video or set a limit for the entire playlist, such as 1080p.
+
+**History.** Want another clip from the same video? Search by title or link, hover over the result and click the scissors. Scorpena opens the original video so you can pick another moment.
 
 ## Installation
 
-1. Open the DMG and drag Scorpena to «Applications».
-2. Launch the program. It is not signed by Apple, so macOS may show a warning on the first launch. Right-click the program → «Open» → «Open».
-3. If that did not help: «System Settings» → «Privacy & Security» → «Open Anyway».
-4. If the message «damaged» appears, run this command in Terminal: `xattr -cr /Applications/Scorpena.app`. It removes the «downloaded from the internet» mark, because of which macOS considers the program suspicious.
+1. Download [Scorpena.dmg](https://github.com/erickkey/Scorpena/releases/latest/download/Scorpena.dmg) and open it.
+2. Drag Scorpena to **Applications** and wait for it to finish copying.
+3. In the same window, double-click **Launch Scorpena**.
 
-**Updates.** These steps are not needed for updates: the program downloads the new version itself, without the «downloaded from the internet» mark, and macOS shows no warning.
+<details>
+<summary><strong>What if macOS can’t verify the developer?</strong></summary>
 
-**Sending the file.** The DMG should be sent via AirDrop or as a link, not through Telegram or WhatsApp: they corrupt the file.
+Apple hasn’t notarized Scorpena. If you downloaded it from the official repository and trust the app, dismiss the macOS warning and keep the installer window open.
 
-## Usage
+Double-click the gear in the installer. In **Privacy & Security**, find Scorpena, click **Open Anyway** and confirm.
 
-1. Paste a link to a video.
-2. Choose a format in the «Video» row (MP4, MOV, WebM, MKV) or the «Audio» row (MP3, WAV, M4A). If needed, choose the quality, the maximum is downloaded by default.
-3. Click «Download».
+If macOS says the file is damaged, don’t open it. Download a fresh copy from the [latest release](https://github.com/erickkey/Scorpena/releases/latest).
 
-**Videos that require signing in.** Some sites require signing in to an account. The program uses the cookies from the user's browser. For Safari, «Full Disk Access» is required: the program tells how to turn it on.
+</details>
 
-## Privacy
+## Frequently asked questions
 
-If an error occurs, Scorpena may send a report to the developer. You can turn off reports in “Advanced”. Manual reports and feedback are sent when you click “Send”.
+<details>
+<summary><strong>Why does the preview look less sharp than the original?</strong></summary>
+<p aria-hidden="true" style="margin:0 0 12px"></p>
 
-## Supporting the project
+Scorpena may use a lower resolution to start playing an online video sooner. When you save a clip, it uses the quality you selected below the preview.
 
-The program is free. Its development can be [supported](https://tips.tips/000490838).
+</details>
 
-For developers: [DEVELOPMENT.md](docs/DEVELOPMENT.md). Only download what you have the right to.
+<details>
+<summary><strong>Why can I download some videos but not others from the same site?</strong></summary>
+<p aria-hidden="true" style="margin:0 0 12px"></p>
+
+Some videos require an account or a subscription. Scorpena can use your existing browser sign-in on this Mac. If it needs disk access to use Safari, it will explain how to grant it.
+
+Scorpena can’t download videos protected by DRM. For a live stream, you’ll need to wait for the creator to publish a recording.
+
+</details>
+
+<details>
+<summary><strong>Can I clear my history without deleting my videos?</strong></summary>
+<p aria-hidden="true" style="margin:0 0 12px"></p>
+
+Yes. Open **Advanced** → **Clean up now**. Select history, previews or unfinished downloads separately. You’ll see how much space you can free up before you confirm. Clearing history leaves your saved files in place.
+
+</details>
+
+<details>
+<summary><strong>How do I change the language, appearance or download speed?</strong></summary>
+<p aria-hidden="true" style="margin:0 0 12px"></p>
+
+Click the gear in the main window. In **Advanced** you can set a download speed limit and choose English, Russian, Spanish, Chinese or Hindi. Click the sun or moon at the top of the main window to switch between light and dark mode.
+
+</details>
+
+<details>
+<summary><strong>How do I update Scorpena?</strong></summary>
+<p aria-hidden="true" style="margin:0 0 12px"></p>
+
+When a new version is available, click **Update** at the top of the main window and confirm. Scorpena will restart on its own.
+
+</details>
+
+<details>
+<summary><strong>How do I contact the developer?</strong></summary>
+<p aria-hidden="true" style="margin:0 0 12px"></p>
+
+Click **Feedback** at the bottom of the main window. Include your contact details if you’d like a reply.
+
+If something goes wrong, Scorpena may send an error report to the developer. You can turn off automatic reports in **Advanced**.
+
+</details>
+
+---
+
+[Support the project](https://tips.tips/000490838)　·　[All releases](https://github.com/erickkey/Scorpena/releases)　·　[Developer guide](https://github.com/erickkey/Scorpena/blob/main/docs/DEVELOPMENT.md)
+
+<sub>Only download material you have the right to use.</sub>

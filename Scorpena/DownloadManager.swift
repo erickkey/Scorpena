@@ -20,6 +20,11 @@ final class DownloadManager: ObservableObject {
         let directory: String
         let name: String
         let conversionFailed: Bool
+        var missingAudio: Bool? // earlier saved queues only had a yes/no result
+        var audioCheck: DownloadAudio.Check?
+        // Set only during delivery or while the source disk is offline.
+        var saveTo: String?
+        var sourceVolume: String?
 
         func url(in root: URL) -> URL? {
             guard directory.hasPrefix("ready-"), UUID(uuidString: String(directory.dropFirst(6))) != nil,
@@ -29,7 +34,33 @@ final class DownloadManager: ObservableObject {
     }
 
     private(set) var preparedFile: PreparedFile?
-    private var completionStatus = ""
+    private var delivery: Task<Void, Never>?
+    private var sourceVolume: String?
+    var waitingForDisk: Bool { needsFolder && preparedFile?.saveTo != nil }
+    /// Queried on the main thread. A returning disk may hold many waiting files.
+    var canResumeDelivery: (() -> Bool)?
+
+    private enum CompletionStatus {
+        case done, audio(String), converted, original
+
+        var text: String {
+            switch self {
+            case .done: return tr("Готово ✅")
+            case .audio(let format): return trf("Готово ✅ (%@)", format)
+            case .converted: return tr("Готово ✅ (перекодировано в H.264)")
+            case .original: return tr("Скачано, но не в H.264")
+            }
+        }
+    }
+    private var completionStatus = CompletionStatus.done
+    private var completedDuration: TimeInterval?
+    private var completedSize: Int64?
+    private var completionLine: String {
+        var line = completionStatus.text
+        if let completedDuration { line += " · " + Self.formatDuration(completedDuration) }
+        if let completedSize { line += " · " + ContentView.formatBytes(completedSize) }
+        return line
+    }
     private var workspaceID: UUID?
     private var workRoot = DownloadManager.partialDir
     private(set) var receivedBytes: Int64 = 0
@@ -41,12 +72,28 @@ final class DownloadManager: ObservableObject {
 
     private enum Job {
         case download
+        case alternateAudio
+        case muxAudio
+        case localClip
         case transcode(reencode: Bool, resizing: Bool, hdr: Bool)
+
+        var isAudioRecovery: Bool {
+            switch self {
+            case .alternateAudio, .muxAudio: return true
+            default: return false
+            }
+        }
+
+        var isPostprocessing: Bool {
+            if case .download = self { return false }
+            if case .localClip = self { return false }
+            return true
+        }
 
         var label: String {
             switch self {
-            case .download: return "yt-dlp"
-            case .transcode: return "ffmpeg"
+            case .download, .alternateAudio: return "yt-dlp"
+            case .transcode, .muxAudio, .localClip: return "ffmpeg"
             }
         }
     }
@@ -63,7 +110,7 @@ final class DownloadManager: ObservableObject {
             // A finished, failed or cancelled download is nothing to resume later.
             switch phase {
             case .finished, .failed, .cancelled:
-                if tracksUnfinished { UnfinishedDownload.clear() }
+                if tracksUnfinished && !isLocalExport { UnfinishedDownload.clear() }
                 removeEmptyStaging()
             case .paused:
                 // A resumed job reuses temp/*.part but creates a new ready directory.
@@ -84,6 +131,7 @@ final class DownloadManager: ObservableObject {
 
     @Published private(set) var isCheckingToolUpdate = false
     @Published private(set) var toolUpdateCheckStatus: String?
+    private var lastToolCheck: (outcome: ToolAutoUpdater.Outcome, seconds: Int)?
     @Published private(set) var ytDlpVersion: String?
     private var toolProgressTimer: Timer?
 
@@ -148,12 +196,17 @@ final class DownloadManager: ObservableObject {
 
     // Auto cookie-fallback state for the current download request.
     private(set) var pendingURL = ""
+    private var localSource: LocalVideo?
+    var isLocalExport: Bool { localSource != nil }
     private(set) var issue: DownloadIssue?
     private var lastAuthReason = ""
     private var pendingMaxHeight: Int?
     private var pendingExactHeight = false
     private var pendingPlaylistLimit = false
     private var sourceAdvertisesHDR = false
+    private var audioSource = DownloadAudio()
+    private var savedVideo: (file: URL, status: CompletionStatus, conversionFailed: Bool, check: DownloadAudio.Check)?
+    private var audioWorkDir: URL?
     private var pendingAudioOnly = false
     private var pendingStripAudio = false
     private var pendingVideoFormat: VideoFormat = .mp4
@@ -212,13 +265,23 @@ final class DownloadManager: ObservableObject {
     private let ytDlpKey = "ytDlpPath"
     private let ffmpegKey = "ffmpegPath"
 
-    /// This download was taken from the saved queue when the program started (not started just now).
-    var isRestoredRun = false
+    private var isResuming = false
+    private var resumeProgress: Double = 0
+    private var restartID = UUID()
+    private var stoppedForRestart = false
     private var languageWatcher: AnyCancellable?
 
-    init(checkAfterForbidden: @escaping UpdateCheck = ToolAutoUpdater.shared.checkAfterForbidden) {
+    init(sharingToolsWith owner: DownloadManager? = nil,
+         checkAfterForbidden: @escaping UpdateCheck = ToolAutoUpdater.shared.checkAfterForbidden) {
         self.checkAfterForbidden = checkAfterForbidden
-        refreshTools()
+        if let owner, owner.toolsReady {
+            // Restoring a batch of completed files must not spawn a tool per card.
+            ytDlpPath = owner.ytDlpPath
+            ffmpegPath = owner.ffmpegPath
+            ytDlpVersion = owner.ytDlpVersion
+        } else {
+            refreshTools()
+        }
         // Whatever error or «cancelled» note is on screen was worded in the old language: it is put into
         // the new one when it is a plain text, and goes away when it cannot be (it has numbers in it).
         languageWatcher = LanguageSettings.shared.$language.dropFirst().sink { [weak self] _ in
@@ -228,7 +291,12 @@ final class DownloadManager: ObservableObject {
     }
 
     private func languageChanged() {
+        if let result = lastToolCheck {
+            toolUpdateCheckStatus = Self.toolResultText(result.outcome, seconds: result.seconds)
+        }
         switch phase {
+        case .finished:
+            statusLine = completionLine
         case .failed(let message):
             if let again = issue?.text ?? retranslated(message) {
                 phase = .failed(again)
@@ -275,6 +343,7 @@ final class DownloadManager: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
             guard let self, !self.isRunning, !self.isProbing else { return }
             ToolAutoUpdater.shared.runIfDue(ytDlp: self.ytDlpPath, knownVersion: self.ytDlpVersion) { [weak self] in
+                self?.lastToolCheck = nil
                 self?.toolUpdateCheckStatus = nil
                 self?.refreshYtDlpVersion()
             }
@@ -283,7 +352,13 @@ final class DownloadManager: ObservableObject {
 
     func cancel() {
         guard isRunning || isPaused else { return }
+        if let delivery {
+            delivery.cancel()
+            return
+        }
         cancelRequested = true
+        if let audioScan, audioScan.isRunning { audioScan.terminate() }
+        audioScan = nil
         userPaused = false
         resumeAfterPause = false
         silentRestart = false
@@ -344,10 +419,11 @@ final class DownloadManager: ObservableObject {
 
     /// Brings back a download that was paused when the app closed: it shows as
     /// paused and nothing runs until «Продолжить».
-    func restorePaused(_ saved: UnfinishedDownload, workspaceID: UUID? = nil) {
+    func restorePaused(_ saved: UnfinishedDownload) {
         guard !isRunning, !isPaused else { return }
         lastRequest = saved
-        self.workspaceID = workspaceID
+        restartID = saved.restartID ?? UUID()
+        workspaceID = saved.workspaceID
         workRoot = Self.workDirectory(destination: URL(fileURLWithPath: saved.destination), workspaceID: workspaceID)
         receivedBytes = 0
         progress = 0
@@ -371,7 +447,7 @@ final class DownloadManager: ObservableObject {
               videoFormat: VideoFormat(rawValue: saved.videoFormat) ?? .mp4,
               audioFormat: AudioFormat(rawValue: saved.audioFormat) ?? .mp3,
               section: saved.section, exactHeight: saved.exactHeight == true, playlistLimit: saved.playlistLimit == true,
-              workspaceID: workspaceID)
+              workspaceID: saved.workspaceID, restartID: saved.restartID, resuming: true)
     }
 
     // MARK: Quality probe
@@ -600,6 +676,7 @@ final class DownloadManager: ObservableObject {
         guard let ytDlp = ytDlpPath, ToolLocator.isBundled(ytDlp) else { return }
         isCheckingToolUpdate = true
         let start = Date()
+        lastToolCheck = nil
         var shownStage = ToolAutoUpdater.Stage.checking
         toolUpdateCheckStatus = Self.toolProgressText(shownStage, since: start)
 
@@ -632,21 +709,24 @@ final class DownloadManager: ObservableObject {
                 self.isCheckingToolUpdate = false
                 let seconds = Int(Date().timeIntervalSince(start).rounded())
                 switch outcome {
-                case .upToDate(let v):
-                    self.ytDlpVersion = v
-                    self.toolUpdateCheckStatus = trf("У тебя последняя версия (%@). Проверка заняла %d с.", v, seconds)
-                case .updated(let from, let to):
-                    self.ytDlpVersion = to
-                    self.toolUpdateCheckStatus = trf("Обновлено: %@ → %@ ✅ (за %d с)", from, to, seconds)
-                case .keptOld(let current, let rejected):
-                    self.toolUpdateCheckStatus = trf("Новая версия %@ не прошла проверку, оставил %@.", rejected, current)
-                case .offline:
-                    self.toolUpdateCheckStatus = tr("Не получилось проверить обновление")
-                case .failed:
-                    self.toolUpdateCheckStatus = tr("Не получилось установить обновление загрузчика")
+                case .upToDate(let v), .updated(_, let v): self.ytDlpVersion = v
+                default: break
                 }
+                self.lastToolCheck = (outcome, seconds)
+                self.toolUpdateCheckStatus = Self.toolResultText(outcome, seconds: seconds)
             }
         })
+    }
+
+    static func toolResultText(_ outcome: ToolAutoUpdater.Outcome, seconds: Int) -> String {
+        switch outcome {
+        case .upToDate(let v): return trf("У тебя последняя версия (%@). Проверка заняла %d с.", v, seconds)
+        case .updated(let from, let to): return trf("Обновлено: %@ → %@ ✅ (за %d с)", from, to, seconds)
+        case .keptOld(let current, let rejected):
+            return trf("Новая версия %@ не прошла проверку, оставил %@.", rejected, current)
+        case .offline: return tr("Не получилось проверить обновление")
+        case .failed: return tr("Не получилось установить обновление загрузчика")
+        }
     }
 
     private static let minStageDisplay: TimeInterval = 3
@@ -727,26 +807,32 @@ final class DownloadManager: ObservableObject {
                section: ClipSection? = nil,
                exactHeight: Bool = false,
                playlistLimit: Bool = false,
-               workspaceID: UUID? = nil) {
+               workspaceID: UUID? = nil, restartID: UUID? = nil, resuming: Bool = false,
+               localVideo: LocalVideo? = nil) {
 
         guard !isRunning, !needsFolder else { return }
-        if !isPaused { receivedBytes = 0 }
+        let continuing = resuming && isPaused && lastRequest?.url == urlString && lastRequest?.destination == destination.path
+        if !continuing { receivedBytes = 0 }
+        resumeProgress = continuing ? progress : 0
+        isResuming = resuming
+        self.restartID = restartID ?? UUID()
         self.workspaceID = workspaceID
         workRoot = Self.workDirectory(destination: destination, workspaceID: workspaceID)
         preparedFile = nil
         issue = nil
         lastDownloadedFile = nil
-        pendingURL = Self.normalizedURLString(urlString)
+        localSource = localVideo
+        pendingURL = localVideo?.key ?? Self.normalizedURLString(urlString)
         lastAuthReason = ""
         needsFullDiskAccess = false
-        if !silentRestart { self.expectedBytes = expectedBytes.map(Double.init) }
+        if !silentRestart && !continuing { self.expectedBytes = expectedBytes.map(Double.init) }
 
-        let url = Self.normalizedURLString(urlString)
-        guard ContentView.isCheckable(urlString) else {
+        let url = pendingURL
+        guard localVideo != nil || ContentView.isCheckable(urlString) else {
             phase = .failed(ContentView.linkHint(urlString)?.text ?? tr("Вставь ссылку на видео."))
             return
         }
-        guard ytDlpPath != nil, ffmpegPath != nil else {
+        guard localVideo != nil || ytDlpPath != nil, ffmpegPath != nil else {
             phase = .failed(tr("Внутри программы не хватает файлов. Скачай Scorpena заново."))
             return
         }
@@ -757,6 +843,7 @@ final class DownloadManager: ObservableObject {
         pendingPlaylistLimit = playlistLimit
         pendingAudioOnly = audioOnly
         pendingStripAudio = stripAudio
+        savedVideo = nil
         pendingVideoFormat = videoFormat
         pendingAudioFormat = audioFormat
         pendingSection = section
@@ -770,9 +857,10 @@ final class DownloadManager: ObservableObject {
         let request = UnfinishedDownload(url: url, destination: destination.path, maxHeight: maxHeight,
                                          audioOnly: audioOnly, stripAudio: stripAudio,
                                          videoFormat: videoFormat.rawValue, audioFormat: audioFormat.rawValue,
-                                         name: nil, section: section, exactHeight: exactHeight, playlistLimit: playlistLimit)
+                                         name: nil, section: section, exactHeight: exactHeight, playlistLimit: playlistLimit,
+                                         workspaceID: workspaceID, restartID: self.restartID)
         lastRequest = request
-        if tracksUnfinished { request.save() }
+        if tracksUnfinished && localVideo == nil { request.save() }
         downloadStartTime = Date()
         lastDestination = destination
         let staging = workRoot.appendingPathComponent("ready-\(UUID().uuidString)", isDirectory: true)
@@ -789,6 +877,8 @@ final class DownloadManager: ObservableObject {
             return
         }
         stagingDir = staging
+        sourceVolume = workspaceID == nil ? nil : (try? staging.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString)
+        audioWorkDir = staging.appendingPathComponent(".audio-" + UUID().uuidString, isDirectory: true)
         lastDownloadedFile = nil
         fragmentedDownload = false
         slowFragmentedSite = url.lowercased().contains("vimeo.")
@@ -799,9 +889,12 @@ final class DownloadManager: ObservableObject {
         transcodeOutput = nil
         transcodeDuration = nil
 
-        buildCookieQueue()
-
-        runNextDownloadAttempt()
+        if let localVideo {
+            startLocalExport(localVideo)
+        } else {
+            buildCookieQueue()
+            runNextDownloadAttempt()
+        }
     }
 
     /// The ordered list of ways to ask the site (no cookies first, then the browsers), for a fresh start of a download.
@@ -837,22 +930,37 @@ final class DownloadManager: ObservableObject {
         runNextDownloadAttempt(retrying: true)
     }
 
+    private var audioTemplate: String {
+        let tag = pendingSection.map { " (" + tr("фрагмент") + " " + $0.fileTag + ")" } ?? ""
+        return "%(title)s\(tag) (Scorpena video downloader).%(ext)s"
+    }
+
     private func runNextDownloadAttempt(retrying: Bool = false) {
         guard !cookieQueue.isEmpty,
               let ytDlp = ytDlpPath,
               let ffmpeg = ffmpegPath,
+              let audioWorkDir,
               let destination = lastDestination else { return }
 
         let source = cookieQueue.removeFirst()
         currentCookieSource = source
+        stoppedForRestart = false
         sourceAdvertisesHDR = false
+        audioSource = DownloadAudio()
 
         let ffmpegDir = (ffmpeg as NSString).deletingLastPathComponent
 
-        // Finished file → hidden staging folder; intermediate files → shared hidden
-        // "temp" folder (so a paused or interrupted download carries on from there).
-        let tempDir = workRoot.appendingPathComponent("temp", isDirectory: true)
-        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        // A whole download always resumes inside its own directory, even if a
+        // different source uses the exact same filename and resolution.
+        // A cut cannot resume. Isolate its intermediate files so an empty result
+        // from an earlier attempt is never reused as a completed audio stream.
+        let tempDir = pendingSection != nil ? audioWorkDir : partialsDirectory
+        do {
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        } catch {
+            phase = .failed(tr("Не получилось записать временный файл."))
+            return
+        }
         func outputArgs(_ template: String) -> [String] {
             ["-P", "home:" + (stagingDir ?? destination).path, "-P", "temp:" + tempDir.path, "-o", template]
         }
@@ -880,20 +988,23 @@ final class DownloadManager: ObservableObject {
         // A part of the video only: yt-dlp cuts it (exact to the frame — the edges are re-encoded).
         var clipTag = ""
         if let section = pendingSection, section.length > 0 {
-            arguments += ["--download-sections", section.ytDlpValue, "--force-keyframes-at-cuts"]
-            // Fade once during the cut, before any remux or audio extraction.
-            if pendingAudioOnly || !pendingStripAudio, let filter = section.audioFadeFilter {
-                arguments += ["--downloader-args", "ffmpeg_o:-af \(filter)"]
-            }
+            arguments += section.downloadArguments(url: pendingURL, withAudio: pendingAudioOnly || !pendingStripAudio,
+                                                    audioOnly: pendingAudioOnly)
             clipTag = " (" + tr("фрагмент") + " " + section.fileTag + ")"
         }
+        let tracks = DownloadAudio.preferredTracks(url: pendingURL, clip: pendingSection != nil)
+        if pendingAudioOnly || !pendingStripAudio {
+            arguments += ["--print", DownloadAudio.template]
+        }
         if pendingAudioOnly {
-            arguments += pendingAudioFormat.ytDlpArgs
+            let selector = tracks.count > 1 ? (tracks + ["b"]).joined(separator: "/") : nil
+            arguments += pendingAudioFormat.ytDlpArgs(selector: selector)
             // «Название (Scorpena video downloader).mp3»
-            arguments += outputArgs("%(title)s\(clipTag) (Scorpena video downloader).%(ext)s")
+            arguments += outputArgs(audioTemplate)
         } else {
             let selector = VideoStreamSelection.formatSelector(height: pendingMaxHeight, exact: pendingExactHeight,
-                                                              stripAudio: pendingStripAudio, playlistLimit: pendingPlaylistLimit)
+                                                              stripAudio: pendingStripAudio, playlistLimit: pendingPlaylistLimit,
+                                                              audio: tracks)
             arguments += VideoStreamSelection.sortArguments + ["-f", selector]
             arguments += ["--print", "before_dl:SCORPENA_RANGE|%(dynamic_range)s"]
             // Defer conversion until FFmpeg has inspected the downloaded video and its color metadata.
@@ -958,9 +1069,15 @@ final class DownloadManager: ObservableObject {
         // the line stay where they were, and the first lines of the new run carry on from there.
         let silent = silentRestart && { if case .download = job { return true } else { return false } }()
         silentRestart = false
-        if case .transcode = job { progress = max(progress, 0.9) }
+        if job.isPostprocessing { progress = max(progress, 0.9) }
         else if silent { streamIndex = -1 }
-        else { progress = 0; streamIndex = -1; streamsExpected = 1; streamSizes = []; streamApprox = [] }
+        else {
+            progress = resumeProgress
+            streamIndex = -1
+            streamsExpected = 1
+            streamSizes = []
+            streamApprox = []
+        }
         if !silent { resetSpeedSmoothing() }
         restartTicker?.invalidate()
         restartTicker = nil
@@ -1006,7 +1123,7 @@ final class DownloadManager: ObservableObject {
                 output.fileHandleForReading.readabilityHandler = nil
                 self?.finish(status: status, reason: reason)
             }
-            if reason == .exit && status != 0 {
+            if reason == .exit {
                 drained.notify(queue: .main, execute: complete)
                 // A surviving child may keep its inherited pipe open.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: complete)
@@ -1028,8 +1145,11 @@ final class DownloadManager: ObservableObject {
             try process.run()
         } catch {
             let converter = job.label == "ffmpeg"
-            DiagnosticReporter.report(.toolBroken, details: executableURL.lastPathComponent + ": " + error.localizedDescription)
-            if converter, transcodeInput != nil { finalizeTranscode(ok: false) }
+            if !isLocalExport {
+                DiagnosticReporter.report(.toolBroken, details: executableURL.lastPathComponent + ": " + error.localizedDescription)
+            }
+            if job.isAudioRecovery { finishWithoutAudio() }
+            else if converter, transcodeInput != nil { finalizeTranscode(ok: false) }
             else { phase = .failed(converter ? tr("Не получилось запустить конвертер") : tr("Не получилось запустить загрузчик")) }
             self.process = nil
         }
@@ -1137,7 +1257,32 @@ final class DownloadManager: ObservableObject {
     }
 
     func handle(line: String) {
+        if line.hasPrefix(DownloadAudio.marker) {
+            if case .download = currentJob { audioSource = DownloadAudio(line: line) }
+            return
+        }
+        if case .localClip = currentJob {
+            // The input path and container metadata never enter a report.
+            if line.hasPrefix("out_time="), let t = Self.parseFFmpegTime(line),
+               let duration = pendingSection?.length, duration > 0 {
+                progress = max(progress, min(0.99, t / duration))
+            }
+            return
+        }
         appendLog(line)
+        if currentJob.isAudioRecovery { return }
+
+        // yt-dlp can silently fall back to a full transfer when a range request
+        // is refused. Offer the restart before continuing a large transfer.
+        if case .download = currentJob, pendingSection == nil, !userPaused, !cancelRequested,
+           line == "[download] Unable to resume", attemptLog.contains("[download] Resuming download at byte"),
+           let process, process.isRunning {
+            stoppedForRestart = true
+            canPause = false
+            process.terminate()
+            return
+        }
+        if stoppedForRestart { return }
 
         if !slowFragmentedSite, line.lowercased().hasPrefix("[vimeo") {
             slowFragmentedSite = true
@@ -1353,8 +1498,17 @@ final class DownloadManager: ObservableObject {
         indeterminate = false
 
         let job = currentJob
+        if case .download = job, pendingSection != nil, let audioWorkDir {
+            try? FileManager.default.removeItem(at: audioWorkDir)
+        }
 
         canPause = false
+        if stoppedForRestart, !cancelRequested, status != 0 {
+            stoppedForRestart = false
+            failResume(.resumeUnsupported)
+            return
+        }
+        stoppedForRestart = false
         if reason == .uncaughtSignal || cancelRequested {
             if userPaused, !cancelRequested, case .download = job {
                 userPaused = false
@@ -1377,6 +1531,14 @@ final class DownloadManager: ObservableObject {
             return
         }
 
+        if case .localClip = job, status != 0 {
+            failLocalExport()
+            return
+        }
+        if job.isAudioRecovery, status != 0 {
+            finishWithoutAudio()
+            return
+        }
         if case .download = job, let live = DownloadIssue.liveIssue(in: attemptLog, failed: false) {
             issue = live
             statusLine = tr("Ошибка")
@@ -1385,16 +1547,22 @@ final class DownloadManager: ObservableObject {
         }
         if status == 0 {
             switch job {
+            case .localClip:
+                completeLocalExport()
+            case .alternateAudio:
+                completeAlternateAudio()
+            case .muxAudio:
+                completeAudioMux()
             case .download:
                 UserDefaults.standard.set(currentCookieSource.storageKey, forKey: lastCookieKey)
                 cookieQueue.removeAll()
                 if pendingAudioOnly {
-                    markVideoFinished(trf("Готово ✅ (%@)", pendingAudioFormat.resultName),
+                    markVideoFinished(.audio(pendingAudioFormat.resultName),
                                       file: newestDownloadedFile(extensions: pendingAudioFormat.fileExtensions))
                 } else if pendingSection != nil || pendingMaxHeight != nil || pendingVideoFormat != .mkv || pendingStripAudio || sourceAdvertisesHDR {
                     checkCodecThenFinish()
                 } else {
-                    markVideoFinished(tr("Готово ✅"), file: newestDownloadedFile(extensions: VideoFormat.fileExtensions))
+                    markVideoFinished(.done, file: newestDownloadedFile(extensions: VideoFormat.fileExtensions))
                 }
             case .transcode(_, let resizing, let hdr):
                 if hdr || resizing, let ffmpeg = ffmpegPath, let output = transcodeOutput {
@@ -1426,6 +1594,15 @@ final class DownloadManager: ObservableObject {
 
         if case .download = job {
             let l = attemptLog.lowercased()
+            if pendingSection == nil, let problem = DownloadIssue.resumeIssue(attemptLog, resuming: isResuming) {
+                failResume(problem)
+                return
+            }
+            if pendingAudioOnly, l.contains("unable to obtain file audio codec") ||
+                l.contains("requested format is not available") || l.contains("does not contain any audio") {
+                recoverAudio()
+                return
+            }
             let browserCookiesFailed = Self.browserCookiesFailed(in: l, cookieArgs: currentCookieSource.ytDlpArgs)
             if Self.safariCookiesBlocked(in: l, cookieArgs: currentCookieSource.ytDlpArgs) {
                 sawSafariPermissionBlock = true
@@ -1532,11 +1709,22 @@ final class DownloadManager: ObservableObject {
             DiagnosticReporter.noteDownloadFailure(category: ffmpeg ? "FFmpeg" : "неизвестная ошибка",
                                                    source: pendingURL, log: attemptLog, section: pendingSection)
         }
-        phase = .failed(isRestoredRun
-            ? tr("Не получилось продолжить загрузку. Попробуй ещё раз.")
-            : (Self.siteGaveNoVideo(attemptLog.lowercased()) ? Self.siteRefusedMessage(pendingURL)
-               : tr("Не получилось скачать файл. Попробуй ещё раз.")))
+        if isResuming, pendingSection == nil {
+            issue = .resumeFailed
+            phase = .failed(DownloadIssue.resumeFailed.text)
+        } else {
+            phase = .failed(Self.siteGaveNoVideo(attemptLog.lowercased()) ? Self.siteRefusedMessage(pendingURL)
+                            : tr("Не получилось скачать файл."))
+        }
         statusLine = tr("Ошибка")
+    }
+
+    private func failResume(_ problem: DownloadIssue) {
+        issue = problem
+        statusLine = tr("Ошибка")
+        DiagnosticReporter.noteDownloadFailure(category: "возобновление загрузки", source: pendingURL,
+                                               log: attemptLog, recovery: problem.key)
+        phase = .failed(problem.text)
     }
 
     /// Ask for fresh media URLs once, then retry only if a verified update was installed.
@@ -1615,7 +1803,8 @@ final class DownloadManager: ObservableObject {
 
     /// The site answered, but with no video files in it (or yt-dlp could not read the page): not the user's to fix.
     static func siteGaveNoVideo(_ l: String) -> Bool {
-        l.contains("no video formats found") || l.contains("only images are available")
+        (l.contains("unable to download webpage") && l.contains("http error 412"))
+            || l.contains("no video formats found") || l.contains("only images are available")
             || l.contains("unable to extract") || l.contains("sabr") || l.contains("solving failed")
     }
 
@@ -1636,6 +1825,7 @@ final class DownloadManager: ObservableObject {
         || l.contains("account cookies are no longer valid")
         // VK and generic
 
+        || l.contains("account authentication is required")
         || l.contains("only available for authorized")
 
         || l.contains("please log in") || l.contains("log in to")
@@ -1666,25 +1856,273 @@ final class DownloadManager: ObservableObject {
         """)
     }
 
-    // MARK: Auto-transcode to H.264
+    // MARK: Local clips
 
-    /// Sets the finished state for a completed video and plays the chime.
-    private func markVideoFinished(_ status: String, file stagedFile: URL?, conversionFailed: Bool = false) {
+    static func previewAudioMap(for file: URL, ffmpeg: String) -> String {
+        let tracks = probeVideo(at: file, ffmpeg: ffmpeg, localOnly: true).localTracks
+        return "0:a:\(tracks?.defaultAudio ?? 0)?"
+    }
+
+    private func startLocalExport(_ source: LocalVideo) {
+        audioSource = DownloadAudio()
+        cookieQueue.removeAll()
+        stoppedForRestart = false
+        currentJob = .localClip
+        log = ""
+        attemptLog = ""
+        progress = 0
+        statusLine = tr("Сохраняю файл…")
+        phase = .running
+        guard let section = pendingSection, section.hasMinimumLength, let ffmpeg = ffmpegPath,
+              let staging = stagingDir, source.isCurrent else { failLocalExport(); return }
+        let audioOnly = pendingAudioOnly
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let info = Self.probeVideo(at: source.file, ffmpeg: ffmpeg, localOnly: true)
+            let cut = LocalVideo.Cut(file: source.file, ffmpeg: ffmpeg, tracks: info.localTracks,
+                                     section: section, audioOnly: audioOnly)
+            DispatchQueue.main.async {
+                guard let self, self.stagingDir == staging, self.isRunning, !self.cancelRequested else { return }
+                guard source.isCurrent, info.codec != nil,
+                      info.duration.map({ section.end <= $0 + 0.1 }) ?? true,
+                      self.pendingAudioOnly || !info.dolbyVision || info.hdr != nil
+                else { self.failLocalExport(); return }
+                self.encodeLocal(source, section: section, cut: cut, info: info, staging: staging, ffmpeg: ffmpeg)
+            }
+        }
+    }
+
+    private func encodeLocal(_ source: LocalVideo, section: ClipSection, cut: LocalVideo.Cut, info: VideoInfo,
+                             staging: URL, ffmpeg: String) {
+        let ext = pendingAudioOnly ? pendingAudioFormat.rawValue : pendingVideoFormat.rawValue
+        let output = staging.appendingPathComponent(source.outputName(clip: section, ext: ext))
+        // Re-encode the requested interval, not a keyframe-aligned stream copy.
+        // Never use the original as a conversion temporary or overwrite a target.
+        let audioMap = source.audioMap(info.localTracks)
+        var args = ["-n", "-nostdin", "-v", "error", "-progress", "pipe:1", "-protocol_whitelist", "file"]
+            + cut.input + ["-map_metadata", "-1", "-map_chapters", "-1"]
+        if pendingAudioOnly {
+            guard info.audioCodec != nil else { finishWithoutAudio(); return }
+            // A header-only MP3 can otherwise look like a successful export.
+            args += ["-vn", "-map", audioMap, "-abort_on", "empty_output"]
+            switch pendingAudioFormat {
+            case .mp3: args += ["-c:a", "libmp3lame", "-b:a", "320k"]
+            case .m4a: args += ["-c:a", "aac", "-b:a", "192k"]
+            case .wav: args += ["-c:a", "pcm_s16le"]
+            }
+        } else {
+            args += ["-map", "0:V:0", "-vf", cut.videoFilter]
+            let odd = [info.width, info.height].compactMap { $0 }.contains { !$0.isMultiple(of: 2) }
+            args += videoEncoder(info: info, odd: odd)
+            if pendingVideoFormat.convertsToH264 {
+                args += ["-movflags", "+faststart"]
+                if info.isHDR { args += ["-tag:v", "hvc1"] }
+            }
+            if pendingStripAudio || info.audioCodec == nil {
+                args += ["-an"]
+            } else {
+                args += ["-map", audioMap]
+                switch pendingVideoFormat {
+                case .mkv: args += ["-c:a", "flac"]
+                case .webm: args += ["-c:a", "libopus", "-b:a", "192k"]
+                case .mp4, .mov: args += ["-c:a", "aac", "-b:a", "192k"]
+                }
+            }
+        }
+        if info.audioCodec != nil, pendingAudioOnly || !pendingStripAudio {
+            args += ["-af", cut.audioFilter]
+        }
+        transcodeOutput = output
+        run(executableURL: URL(fileURLWithPath: ffmpeg), arguments: args + [output.path],
+            environment: ProcessInfo.processInfo.environment, job: .localClip, startStatus: tr("Сохраняю файл…"))
+    }
+
+    private func completeLocalExport() {
+        guard let output = transcodeOutput, localSource?.isCurrent == true,
+              let size = try? output.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0,
+              pendingSection != nil else { failLocalExport(); return }
+        markVideoFinished(.done, file: output)
+    }
+
+    private func failLocalExport() {
+        if let output = transcodeOutput { try? FileManager.default.removeItem(at: output) }
+        transcodeOutput = nil
+        let missing = localSource.map { !FileManager.default.fileExists(atPath: $0.file.path) } ?? true
+        if pendingAudioOnly && !missing { finishWithoutAudio(); return }
+        let problem = DownloadIssue(missing ? "Файл не найден" : "Не получилось преобразовать видео")
+        issue = problem
+        statusLine = tr("Ошибка")
+        phase = .failed(problem.text)
+    }
+
+    // MARK: Audio verification and recovery
+
+    private var audioScan: Process?
+
+    /// nil means the picture is unusable, independent of the audio result.
+    private func verifyMedia(_ file: URL, completion: @escaping (DownloadAudio.Check?) -> Void) {
+        guard let ffmpeg = ffmpegPath else { completion(nil); return }
+        let staging = stagingDir
+        let section = pendingSection
+        let audioOnly = pendingAudioOnly
+        let muted = pendingStripAudio
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result: DownloadAudio.Check?
+            let hasPicture = audioOnly || (section?.containsPicture(file, ffmpeg: ffmpeg)
+                ?? DownloadAudio.containsPicture(file, ffmpeg: ffmpeg))
+            if !hasPicture {
+                result = nil
+            } else if !audioOnly && muted {
+                result = .present
+            } else {
+                result = DownloadAudio.check(file, ffmpeg: ffmpeg, clipLength: section?.length, audioOnly: audioOnly) { [weak self] scan in
+                    DispatchQueue.main.async {
+                        guard let self, self.isRunning, !self.cancelRequested, self.stagingDir == staging else {
+                            if scan.isRunning { scan.terminate() }
+                            return
+                        }
+                        self.audioScan = scan
+                    }
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self, self.isRunning, !self.cancelRequested, self.stagingDir == staging else { return }
+                self.audioScan = nil
+                completion(result)
+            }
+        }
+    }
+
+    /// Validate the delivered container, including passthrough MKV and files
+    /// created by a converter. An intentional mute never starts an audio repair.
+    private func markVideoFinished(_ status: CompletionStatus, file stagedFile: URL?, conversionFailed: Bool = false) {
+        guard let file = stagedFile else {
+            prepareFile(status, file: stagedFile, conversionFailed: conversionFailed)
+            return
+        }
+        verifyMedia(file) { [weak self] result in
+            guard let self else { return }
+            if self.localSource?.isCurrent == false { self.failLocalExport(); return }
+            guard let result else {
+                if self.isLocalExport { self.failLocalExport(); return }
+                // Do not deliver a file we know has the wrong picture or length.
+                let whole = self.pendingSection == nil
+                let problem = DownloadIssue(whole ? "Не получилось скачать файл." : "Не получилось преобразовать видео")
+                self.issue = problem
+                self.statusLine = tr("Ошибка")
+                self.phase = .failed(problem.text)
+                DiagnosticReporter.noteDownloadFailure(category: whole ? "проверка видео" : "проверка видеофрагмента", source: self.pendingURL,
+                                                       log: self.attemptLog, section: self.pendingSection)
+                return
+            }
+            switch result {
+            case .present, .unverified:
+                // A failed check is not evidence that the file is bad.
+                self.prepareFile(status, file: file, conversionFailed: conversionFailed, audioCheck: result)
+            case .missing, .truncated:
+                if self.pendingAudioOnly {
+                    try? FileManager.default.removeItem(at: file)
+                } else {
+                    self.savedVideo = (file, status, conversionFailed, result)
+                }
+                self.recoverAudio()
+            }
+        }
+    }
+
+    /// One different source, only when advertised. The already converted
+    /// picture remains untouched until a verified replacement is available.
+    private func recoverAudio() {
+        guard !isLocalExport, let selector = audioSource.alternate, let work = audioWorkDir, let stagingDir,
+              let ytDlp = ytDlpPath, let ffmpeg = ffmpegPath else { finishWithoutAudio(); return }
+        audioSource.alternate = nil
+        do { try FileManager.default.createDirectory(at: work, withIntermediateDirectories: false) }
+        catch { finishWithoutAudio(); return }
+        let bin = (ffmpeg as NSString).deletingLastPathComponent
+        var args = ["--no-playlist", "--no-color", "--newline", "--ffmpeg-location", bin,
+                    "--socket-timeout", "20", "--retries", "1", "--fragment-retries", "1",
+                    "-P", "temp:" + work.path]
+            + Self.jsRuntimeArgs() + SpeedLimit.ytDlpArgs(kbit: pendingSpeedLimit)
+        if let section = pendingSection { args += section.downloadArguments(url: pendingURL, withAudio: true, audioOnly: true) }
+        if pendingAudioOnly {
+            args += pendingAudioFormat.ytDlpArgs(selector: selector)
+            args += ["-P", "home:" + stagingDir.path, "-o", audioTemplate]
+        } else {
+            args += ["-f", selector, "-P", "home:" + work.path, "-o", "track.%(ext)s"]
+        }
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = Self.toolSearchPath(ytDlp: ytDlp, extraFirst: [bin])
+        run(executableURL: URL(fileURLWithPath: ytDlp), arguments: args + currentCookieSource.ytDlpArgs + [pendingURL],
+            environment: env, job: .alternateAudio, startStatus: tr("Скачивание аудио…"), resetLog: false)
+    }
+
+    private func completeAlternateAudio() {
+        if pendingAudioOnly {
+            guard let file = newestDownloadedFile(extensions: pendingAudioFormat.fileExtensions) else { finishWithoutAudio(); return }
+            markVideoFinished(.audio(pendingAudioFormat.resultName), file: file)
+            return
+        }
+        guard let video = savedVideo, let ffmpeg = ffmpegPath, let work = audioWorkDir,
+              let track = (try? FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil))?
+                .first(where: { $0.deletingPathExtension().lastPathComponent == "track" }) else {
+            finishWithoutAudio()
+            return
+        }
+        let output = work.appendingPathComponent("mux").appendingPathExtension(video.file.pathExtension)
+        let codec = video.file.pathExtension.lowercased() == "webm" ? "libopus" : "aac"
+        let args = ["-nostdin", "-hide_banner", "-i", video.file.path, "-i", track.path,
+                    "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", codec, "-b:a", "192k",
+                    "-map_metadata", "0", output.path]
+        run(executableURL: URL(fileURLWithPath: ffmpeg), arguments: args, environment: ProcessInfo.processInfo.environment,
+            job: .muxAudio, startStatus: tr("Склеиваю видео и звук…"), resetLog: false)
+    }
+
+    private func completeAudioMux() {
+        guard let video = savedVideo, let work = audioWorkDir else { finishWithoutAudio(); return }
+        let output = work.appendingPathComponent("mux").appendingPathExtension(video.file.pathExtension)
+        verifyMedia(output) { [weak self] result in
+            guard let self else { return }
+            guard result == .present, rename(output.path, video.file.path) == 0 else { self.finishWithoutAudio(); return }
+            self.prepareFile(video.status, file: video.file, conversionFailed: video.conversionFailed)
+        }
+    }
+
+    private func finishWithoutAudio() {
+        if let video = savedVideo {
+            prepareFile(video.status, file: video.file, conversionFailed: video.conversionFailed, audioCheck: video.check)
+        } else {
+            let problem = DownloadIssue("Не получилось скачать звук")
+            issue = problem
+            statusLine = tr("Ошибка")
+            phase = .failed(problem.text)
+            guard !isLocalExport else { return }
+            DiagnosticReporter.noteDownloadFailure(category: "аудио", source: pendingURL, log: log, section: pendingSection)
+        }
+    }
+
+    private func prepareFile(_ status: CompletionStatus, file stagedFile: URL?, conversionFailed: Bool = false,
+                             audioCheck: DownloadAudio.Check = .present) {
         guard let file = stagedFile, let staging = stagingDir, let destination = lastDestination,
               file.deletingLastPathComponent().standardizedFileURL.path == staging.standardizedFileURL.path else {
             phase = .failed(FileReveal.missingText(folder: false))
             statusLine = tr("Ошибка")
             return
         }
+        removeAudioWork()
+        transcodeOutput = nil
         preparedFile = PreparedFile(directory: staging.lastPathComponent, name: file.lastPathComponent,
-                                    conversionFailed: conversionFailed)
+                                    conversionFailed: conversionFailed, audioCheck: audioCheck, sourceVolume: sourceVolume)
         completionStatus = status
         savePreparedFile(to: destination)
     }
 
     /// Restore only the finished file. No downloader or converter is involved.
     func restorePreparedFile(_ prepared: PreparedFile, item: QueuedDownload) {
+        guard delivery == nil else { return }
+        audioSource = DownloadAudio()
+        transcodeOutput = nil
+        issue = nil
         pendingURL = item.url
+        localSource = item.localVideo
         pendingMaxHeight = item.maxHeight
         pendingExactHeight = item.exactHeight == true
         pendingAudioOnly = item.audioOnly
@@ -1701,58 +2139,133 @@ final class DownloadManager: ObservableObject {
         workspaceID = item.workspaceID
         workRoot = Self.workDirectory(destination: item.destination, workspaceID: item.workspaceID)
         stagingDir = prepared.url(in: workRoot)?.deletingLastPathComponent()
-        completionStatus = tr("Готово ✅")
-        waitForFolderOrReportMissing()
+        completionStatus = .done
+        if let folder = prepared.saveTo {
+            savePreparedFile(to: URL(fileURLWithPath: folder, isDirectory: true))
+        } else {
+            waitForFolderOrReportMissing()
+        }
+    }
+
+    /// The work directory is on the selected disk only when local storage was low.
+    /// A disconnected source is not evidence that the user deleted the file.
+    private static func sourceDiskUnavailable(root: URL, volume: String?) -> Bool {
+        let parent = root.deletingLastPathComponent()
+        if let expected = volume,
+           let actual = try? parent.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString {
+            return actual != expected
+        }
+        let parts = parent.standardizedFileURL.pathComponents
+        if parts.count >= 3, parts[1] == "Volumes" {
+            return !FileManager.default.fileExists(atPath: "/Volumes/" + parts[2])
+        }
+        return !FileManager.default.fileExists(atPath: parent.path)
+    }
+
+    private var sourceDiskUnavailable: Bool {
+        workspaceID != nil && Self.sourceDiskUnavailable(root: workRoot, volume: preparedFile?.sourceVolume)
     }
 
     private func waitForFolderOrReportMissing() {
-        if let url = preparedFile?.url(in: workRoot), FileManager.default.fileExists(atPath: url.path) {
-            progress = 1
-            statusLine = ""
-            phase = .awaitingFolder
+        guard let source = preparedFile?.url(in: workRoot) else { reportMissingFile(); return }
+        if sourceDiskUnavailable, let destination = preparedFile?.saveTo ?? lastDestination?.path {
+            preparedFile?.saveTo = destination
+            recheckDisk(for: source, destination: destination)
+        } else if FileManager.default.fileExists(atPath: source.path) {
+            preparedFile?.saveTo = nil
         } else {
-            preparedFile = nil
-            statusLine = tr("Ошибка")
-            phase = .failed(FileReveal.missingText(folder: false))
+            reportMissingFile()
+            return
+        }
+        progress = 1
+        statusLine = ""
+        phase = .awaitingFolder
+    }
+
+    private func recheckDisk(for source: URL, destination: String) {
+        let root = workRoot
+        let volume = preparedFile?.sourceVolume
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) { [weak self] in
+            let offline = Self.sourceDiskUnavailable(root: root, volume: volume)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.waitingForDisk, self.preparedFile?.url(in: self.workRoot) == source else { return }
+                if offline || self.canResumeDelivery?() == false {
+                    self.recheckDisk(for: source, destination: destination)
+                } else {
+                    self.savePreparedFile(to: URL(fileURLWithPath: destination, isDirectory: true))
+                }
+            }
         }
     }
 
-    func savePreparedFile(to folder: URL) {
-        guard let prepared = preparedFile, let source = prepared.url(in: workRoot) else {
-            waitForFolderOrReportMissing()
-            return
-        }
-        let file: URL
-        do {
-            file = try Self.deliver(source, to: folder)
-        } catch {
-            waitForFolderOrReportMissing()
-            return
-        }
+    private func reportMissingFile() {
         preparedFile = nil
-        lastDestination = folder
-        lastDownloadedFile = file
-        let status = completionStatus
-        progress = 1
-        let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
-        if let start = downloadStartTime {
-            statusLine = "\(status) · \(Self.formatDuration(Date().timeIntervalSince(start)))"
-        } else {
-            statusLine = status
+        statusLine = tr("Ошибка")
+        phase = .failed(FileReveal.missingText(folder: false))
+    }
+
+    func savePreparedFile(to folder: URL) {
+        guard delivery == nil, var prepared = preparedFile, let source = prepared.url(in: workRoot) else { return }
+        let retryingSave = needsFolder || prepared.saveTo != nil
+        prepared.saveTo = folder.path
+        preparedFile = prepared
+        guard !sourceDiskUnavailable else { waitForFolderOrReportMissing(); return }
+        canPause = false
+        statusLine = tr("Сохраняю файл…")
+        phase = .running
+        delivery = Task.detached(priority: .userInitiated) { [self] in
+            let result = Result { try FileDelivery.deliver(source, to: folder) }
+            let cancelled = Task.isCancelled
+            await MainActor.run {
+                self.delivery = nil
+                switch result {
+                case .success(let output):
+                    self.didDeliver(output.url, size: output.size)
+                case .failure where cancelled && !retryingSave:
+                    self.preparedFile = nil
+                    self.finishCancellation()
+                case .failure:
+                    self.waitForFolderOrReportMissing()
+                }
+            }
         }
-        if let size { statusLine += " · " + ContentView.formatBytes(size) }
+    }
+
+    private func didDeliver(_ file: URL, size: Int64) {
+        guard let prepared = preparedFile else { return }
+        preparedFile = nil
+        lastDestination = file.deletingLastPathComponent()
+        lastDownloadedFile = file
+        let audioCheck = prepared.audioCheck ?? (prepared.missingAudio == true ? .missing : .present)
+        progress = 1
+        completedDuration = downloadStartTime.map { Date().timeIntervalSince($0) }
+        completedSize = size
+        statusLine = completionLine
         downloadStartTime = nil
         if recordsHistory {
             let key = QueuedDownload(url: pendingURL, destination: lastDestination ?? URL(fileURLWithPath: NSHomeDirectory()),
                                      maxHeight: pendingMaxHeight, audioOnly: pendingAudioOnly, stripAudio: pendingStripAudio,
                                      videoFormat: pendingVideoFormat, audioFormat: pendingAudioFormat,
-                                     section: pendingSection, exactHeight: pendingExactHeight).settingsKey
+                                     section: pendingSection, exactHeight: pendingExactHeight, localVideo: localSource).settingsKey
             DownloadHistory.shared.record(url: pendingURL, audioOnly: pendingAudioOnly,
-                                          ytDlp: ytDlpPath, cookieArgs: currentCookieSource.ytDlpArgs,
+                                          ytDlp: isLocalExport ? nil : ytDlpPath, cookieArgs: isLocalExport ? [] : currentCookieSource.ytDlpArgs,
                                           filePath: file.path, settingsKey: key,
-                                          section: pendingSection, fileSize: size, ffmpeg: ffmpegPath)
+                                          section: pendingSection, fileSize: size, ffmpeg: ffmpegPath, audioCheck: audioCheck, localVideo: localSource)
         }
-        if prepared.conversionFailed {
+        if audioCheck == .unverified && !isLocalExport {
+            DiagnosticReporter.noteDownloadFailure(category: "сбой проверки звука", source: pendingURL, log: log, section: pendingSection)
+        }
+        if audioCheck == .missing || audioCheck == .truncated {
+            let problem = DownloadIssue(audioCheck == .truncated
+                ? "Видео сохранено. Часть видео без звука" : "Видео сохранено без звука")
+            statusLine = tr("Готово")
+            issue = problem
+            phase = .failed(problem.text)
+            if !isLocalExport && (audioSource.expectsAudio || audioCheck == .truncated) {
+                let category = audioCheck == .truncated ? "неполная звуковая дорожка" : "видео без звука"
+                DiagnosticReporter.noteDownloadFailure(category: category, source: pendingURL, log: log, section: pendingSection)
+            }
+        } else if prepared.conversionFailed {
             let problem = DownloadIssue("Файл сохранён в исходном формате. Не получилось преобразовать видео в H.264.")
             statusLine = tr("Скачано, но не в H.264")
             issue = problem
@@ -1805,6 +2318,7 @@ final class DownloadManager: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, self.isRunning, self.stagingDir == staging else { return }
                 let codec = info.codec?.lowercased()
+                if info.audioCodec != nil { self.audioSource.expectsAudio = true }
                 if self.pendingExactHeight, let expected = self.pendingMaxHeight,
                    info.height != expected, info.codedHeight != expected {
                     let problem = DownloadIssue("Не нашёлся формат под выбранное качество. Попробуй «Максимальное».")
@@ -1843,7 +2357,7 @@ final class DownloadManager: ObservableObject {
                 if reencode || changeContainer || correctStart || (self.pendingStripAudio && (info.audioCodec != nil || codec == nil)) {
                     self.startTranscode(input: file, ffmpeg: ffmpeg, info: info, reencode: reencode, resizeLimit: resizeLimit)
                 } else {
-                    self.markVideoFinished(tr("Готово ✅"), file: file)
+                    self.markVideoFinished(.done, file: file)
                 }
             }
         }
@@ -1856,6 +2370,23 @@ final class DownloadManager: ObservableObject {
         case "vorbis": return "0.005"
         default: return nil
         }
+    }
+
+    private func videoEncoder(info: VideoInfo, odd: Bool) -> [String] {
+        var args: [String] = []
+        if pendingVideoFormat == .webm {
+            args += ["-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0", "-cpu-used", "4"]
+        } else if let hdr = info.hdr {
+            args += ["-c:v", "libx265", "-preset", "fast", "-crf", "20"]
+            if hdr.transfer == "smpte2084" { args += ["-x265-params", "hdr10=1:repeat-headers=1"] }
+        } else {
+            args += ["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", odd ? "yuv444p" : "yuv420p"]
+        }
+        if let hdr = info.hdr {
+            args += ["-pix_fmt", odd ? "yuv444p10le" : "yuv420p10le", "-color_range", hdr.range,
+                     "-colorspace", hdr.matrix, "-color_primaries", hdr.primaries, "-color_trc", hdr.transfer]
+        }
+        return args
     }
 
     private func startTranscode(input: URL, ffmpeg: String, info: VideoInfo, reencode: Bool, resizeLimit: Int?) {
@@ -1899,17 +2430,8 @@ final class DownloadManager: ObservableObject {
                 let offset = #"STARTPTS*between(STARTPTS*TB\,0\,0.005)"#
                 args += ["-bsf:v", "setts=pts=PTS-\(offset):dts=DTS-\(offset)"]
             }
-        } else if pendingVideoFormat == .webm {
-            args += ["-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0", "-cpu-used", "4"]
-        } else if let hdr = info.hdr {
-            args += ["-c:v", "libx265", "-preset", "fast", "-crf", "20"]
-            if hdr.transfer == "smpte2084" { args += ["-x265-params", "hdr10=1:repeat-headers=1"] }
         } else {
-            args += ["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", oddHeight ? "yuv444p" : "yuv420p"]
-        }
-        if reencode, let hdr = info.hdr {
-            args += ["-pix_fmt", oddHeight ? "yuv444p10le" : "yuv420p10le", "-color_range", hdr.range,
-                     "-colorspace", hdr.matrix, "-color_primaries", hdr.primaries, "-color_trc", hdr.transfer]
+            args += videoEncoder(info: info, odd: oddHeight)
         }
         if pendingStripAudio {
             args += ["-an"]
@@ -1964,7 +2486,7 @@ final class DownloadManager: ObservableObject {
                 } else {
                     _ = try fm.replaceItemAt(input, withItemAt: output)
                 }
-                markVideoFinished(reencode && pendingVideoFormat.convertsToH264 && !hdr ? tr("Готово ✅ (перекодировано в H.264)") : tr("Готово ✅"),
+                markVideoFinished(reencode && pendingVideoFormat.convertsToH264 && !hdr ? .converted : .done,
                                   file: finished)
                 return
             } catch {
@@ -1982,7 +2504,7 @@ final class DownloadManager: ObservableObject {
             let category = hdr || changeContainer || (!resizing && !pendingStripAudio) ? "формат видео" : (resizing ? "разрешение видео" : "видео без звука")
             DiagnosticReporter.noteDownloadFailure(category: category, source: pendingURL, log: attemptLog, section: pendingSection)
         } else {
-            markVideoFinished(tr("Скачано, но не в H.264"), file: input, conversionFailed: true)
+            markVideoFinished(.original, file: input, conversionFailed: true)
         }
     }
 
@@ -1993,8 +2515,22 @@ final class DownloadManager: ObservableObject {
         AppSupport.folder.appendingPathComponent("Partial", isDirectory: true)
     }
 
+    /// A deliberate restart changes the ID. Pausing and reopening keep it.
+    private var partialsDirectory: URL {
+        workRoot.appendingPathComponent("temp", isDirectory: true)
+            .appendingPathComponent(restartID.uuidString, isDirectory: true)
+    }
+
+    private func removeAudioWork() {
+        if let work = audioWorkDir { try? FileManager.default.removeItem(at: work) }
+        audioWorkDir = nil
+        savedVideo = nil
+    }
+
     /// The staging folder of a download that ended without a finished file.
     private func removeEmptyStaging() {
+        removeAudioWork()
+        rmdir(partialsDirectory.path)
         // rmdir only succeeds for an empty directory, even if the disk is
         // unplugged or another process adds a file during cleanup.
         if let staging = stagingDir, rmdir(staging.path) == 0 { stagingDir = nil }
@@ -2002,32 +2538,6 @@ final class DownloadManager: ObservableObject {
             rmdir(workRoot.appendingPathComponent("temp").path)
             rmdir(workRoot.path)
         }
-    }
-
-    /// Moves the finished file from the hidden staging folder into the chosen
-    /// folder (never overwriting something already there) and returns where it is now.
-    private static func deliver(_ file: URL, to destination: URL) throws -> URL {
-        let fm = FileManager.default
-        // Never recreate the name of an unplugged drive as a local directory in /Volumes.
-        let parts = destination.standardizedFileURL.pathComponents
-        if parts.count >= 3, parts[1] == "Volumes" {
-            let volume = "/" + parts[1] + "/" + parts[2]
-            guard fm.fileExists(atPath: volume) else { throw CocoaError(.fileNoSuchFile) }
-        }
-        // A later cleanup may discard everything inside Partial, so it cannot be a destination.
-        let folder = destination.resolvingSymlinksInPath().standardizedFileURL.path
-        let partial = partialDir.resolvingSymlinksInPath().standardizedFileURL.path
-        guard folder != partial, !folder.hasPrefix(partial + "/") else { throw CocoaError(.fileWriteNoPermission) }
-        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
-        var target = destination.appendingPathComponent(file.lastPathComponent)
-        var copyNumber = 2
-        while fm.fileExists(atPath: target.path) {
-            let name = file.deletingPathExtension().lastPathComponent
-            target = destination.appendingPathComponent("\(name) (\(copyNumber))").appendingPathExtension(file.pathExtension)
-            copyNumber += 1
-        }
-        try fm.moveItem(at: file, to: target)
-        return target
     }
 
     /// Newest matching file in the staging folder (yt-dlp just wrote it).
@@ -2089,6 +2599,7 @@ final class DownloadManager: ObservableObject {
         var codec: String?
         var duration: Double?
         var audioCodec: String?
+        var localTracks: LocalVideo.Tracks?
         var width: Int?
         var height: Int?
         var codedHeight: Int?
@@ -2105,12 +2616,20 @@ final class DownloadManager: ObservableObject {
         pattern: #"([\w-]+)/([\w-]+)/(smpte2084|arib-std-b67)"#
     )
 
+    /// AVPlayer can miss tracks in some containers. Confirm absence on the original
+    /// using the same probe that will be used to export it. A failed probe is inconclusive.
+    static func confirmNoLocalAudio(_ url: URL, ffmpeg: String?) -> Bool {
+        guard let ffmpeg else { return false }
+        let info = probeVideo(at: url, ffmpeg: ffmpeg, localOnly: true)
+        return info.codec != nil && info.audioCodec == nil
+    }
+
     /// Runs `ffmpeg -i FILE` (which exits non-zero but prints stream info) and
     /// reads the first video stream, matching the stream mapped by the converter.
-    private static func probeVideo(at url: URL, ffmpeg: String) -> VideoInfo {
+    private static func probeVideo(at url: URL, ffmpeg: String, localOnly: Bool = false) -> VideoInfo {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: ffmpeg)
-        p.arguments = ["-hide_banner", "-i", url.path]
+        p.arguments = ["-hide_banner"] + (localOnly ? ["-protocol_whitelist", "file"] : []) + ["-i", url.path]
         let errPipe = Pipe()
         p.standardError = errPipe
         p.standardOutput = Pipe()
@@ -2171,7 +2690,8 @@ final class DownloadManager: ObservableObject {
                 duration = parseHMS(line, regex: ffmpegDurationRegex)
             }
         }
-        return VideoInfo(codec: codec, duration: duration, audioCodec: audioCodec, width: width, height: height,
+        return VideoInfo(codec: codec, duration: duration, audioCodec: audioCodec,
+                         localTracks: localOnly ? LocalVideo.Tracks(probe: text) : nil, width: width, height: height,
                          codedHeight: codedHeight, hdr: hdr, dolbyVision: dolbyVision)
     }
 

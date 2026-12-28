@@ -34,6 +34,20 @@ struct PlaylistLink {
         var cookies: [String] = []
     }
 
+    static func playlistIssue(_ log: String) -> String? {
+        let last = log.lowercased().components(separatedBy: "error:").last ?? ""
+        if ["playlist has been deleted", "playlist was deleted", "playlist has been removed",
+            "playlist was removed"].contains(where: last.contains) { return tr("Плейлист удалён.") }
+        if ["private playlist", "playlist is private", "playlist is password protected"].contains(where: last.contains) {
+            return tr("Доступ к этому плейлисту ограничен.")
+        }
+        if last.contains("playlist is empty") { return tr("В плейлисте нет видео.") }
+        if last.contains("no available videos") || last.contains("all videos are unavailable") {
+            return tr("В этом плейлисте нет доступных видео.")
+        }
+        return nil
+    }
+
     /// Reads the playlist's title and videos (without downloading anything).
     /// Blocking — call from a background queue. `entries` holds at most `limit`
     /// videos; `total` is how many the playlist really has.
@@ -42,7 +56,9 @@ struct PlaylistLink {
         for cookies in DownloadManager.metadataCookieArgs(trySafari: true) {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: ytDlp)
-            p.arguments = ["--flat-playlist", "--no-warnings", "--print", "%(url)s\t%(title)s\t%(playlist_title)s"]
+            p.arguments = ["--flat-playlist", "--skip-download", "--no-warnings",
+                           "--print", "%(url)s\t%(title)s\t%(playlist_title)s\t%(availability)s",
+                           "--print", "playlist:SCORPENA_COUNT|%(playlist_count)s"]
                 + DownloadManager.jsRuntimeArgs() + cookies + [listURL]
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = DownloadManager.toolSearchPath(ytDlp: ytDlp)
@@ -62,13 +78,18 @@ struct PlaylistLink {
                 let blocked = DownloadManager.safariCookiesBlocked(in: text, cookieArgs: cookies)
                 safariBlocked = safariBlocked || blocked
                 if DownloadManager.isAuthWall(text.lowercased()) {
-                    failure = DownloadManager.isBotCheck(text.lowercased()) ? DownloadManager.youTubeBotMessage() : DownloadManager.authWallMessage(fdaBlocked: false, link: listURL)
+                    failure = playlistIssue(text) ?? (DownloadManager.isBotCheck(text.lowercased()) ? DownloadManager.youTubeBotMessage() : DownloadManager.authWallMessage(fdaBlocked: false, link: listURL))
                     continue
                 }
                 if DownloadManager.browserCookiesFailed(in: text, cookieArgs: cookies) { continue }
                 safariBlocked = false
-                if let issue = DownloadIssue.classify(text, link: listURL) { failure = issue.text }
-                else { DiagnosticReporter.noteDownloadFailure(category: "ошибка плейлиста", source: listURL, log: text) }
+                if let message = playlistIssue(text) { failure = message }
+                else if let issue = DownloadIssue.classify(text, link: listURL, canChangeQuality: false),
+                        issue != .connectionLost { failure = issue.text }
+                else {
+                    failure = tr("Не получилось открыть плейлист.")
+                    DiagnosticReporter.noteDownloadFailure(category: "ошибка плейлиста", source: listURL, log: text)
+                }
                 return nil
             }
 
@@ -78,13 +99,37 @@ struct PlaylistLink {
             }
             var title: String?
             var entries: [Entry] = []
+            var unavailable = 0
+            var count: Int?
             for line in text.split(separator: "\n") {
+                if line.hasPrefix("SCORPENA_COUNT|") {
+                    count = Int(line.dropFirst("SCORPENA_COUNT|".count))
+                    continue
+                }
                 let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+                // A private video with a real title may be accessible to its owner.
+                if parts.count > 1, ["[Deleted video]", "[Private video]"].contains(parts[1]),
+                   parts.count < 4 || parts[3] != "public" {
+                    unavailable += 1
+                    continue
+                }
                 guard let url = clean(parts.first), url.hasPrefix("http") else { continue }
                 if title == nil { title = clean(parts.count > 2 ? parts[2] : nil) }
                 entries.append(Entry(url: url, title: clean(parts.count > 1 ? parts[1] : nil)))
             }
-            if entries.isEmpty { safariBlocked = false; failure = tr("В плейлисте нет видео"); return nil }
+            if entries.isEmpty {
+                safariBlocked = false
+                if unavailable > 0, count == nil || count == unavailable {
+                    failure = tr("В этом плейлисте нет доступных видео.")
+                } else if count == 0 {
+                    failure = tr("В плейлисте нет видео.")
+                } else {
+                    failure = tr("Не получилось открыть плейлист.")
+                    DiagnosticReporter.noteDownloadFailure(category: "ошибка плейлиста", source: listURL,
+                                                          log: "ERROR: No readable playlist entries")
+                }
+                return nil
+            }
             return Contents(title: title, entries: Array(entries.prefix(limit)), total: entries.count, cookies: cookies)
         }
         return nil
@@ -288,14 +333,13 @@ enum PlaylistFlow {
 
     private static var reading = false
 
-    static func start(_ list: PlaylistLink, ytDlp: String?, audioOnly: Bool, stripAudio: Bool,
-                      destination: URL, hooks: Hooks) {
+    static func start(_ list: PlaylistLink, ytDlp: String?, request: QueuedDownload, hooks: Hooks) {
         guard let ytDlp, !reading else { return }
         reading = true
         hooks.status(tr("Читаю плейлист…"), false)
         DispatchQueue.global(qos: .userInitiated).async {
             var blocked = false
-            var failure = tr("Не получилось открыть плейлист. Попробуй ещё раз.")
+            var failure = tr("Не получилось открыть плейлист.")
             let result = PlaylistLink.fetch(listURL: list.listURL, ytDlp: ytDlp, safariBlocked: &blocked, failure: &failure)
             let needsAccess = blocked && result == nil
             DispatchQueue.main.async {
@@ -306,14 +350,14 @@ enum PlaylistFlow {
                     if needsAccess { hooks.safariBlocked() }
                 }
                 guard result != nil || list.hasVideo else { return }
-                ask(list, result: result, ytDlp: ytDlp, audioOnly: audioOnly, stripAudio: stripAudio, destination: destination, hooks: hooks)
+                ask(list, result: result, ytDlp: ytDlp, request: request, hooks: hooks)
             }
         }
     }
 
     private static func ask(_ list: PlaylistLink,
                             result: PlaylistLink.Contents?,
-                            ytDlp: String, audioOnly: Bool, stripAudio: Bool, destination: URL, hooks: Hooks) {
+                            ytDlp: String, request: QueuedDownload, hooks: Hooks) {
         var text: String
         switch (result, list.hasVideo) {
         case let (result?, _) where result.total == 1:
@@ -328,14 +372,16 @@ enum PlaylistFlow {
         if let result, result.total > result.entries.count {
             text += "\n\n" + trf("За один раз добавятся первые %d.", result.entries.count)
         }
-        let quality = result != nil && !audioOnly ? PlaylistQualityCheck() : nil
+        let quality = result != nil && !request.audioOnly ? PlaylistQualityCheck() : nil
         PlaylistQuestionPanel.shared.ask(message: text, canTakeWhole: result != nil, canTakeSingle: list.hasVideo, quality: quality) { choice in
             switch choice {
             case .whole(let maxHeight):
                 if let result {
-                    let added = enqueue(result, list: list, maxHeight: maxHeight, audioOnly: audioOnly, stripAudio: stripAudio, destination: destination)
+                    let added = enqueue(result, list: list, maxHeight: maxHeight, audioOnly: request.audioOnly,
+                                        stripAudio: request.stripAudio, destination: request.destination,
+                                        videoFormat: request.videoFormat, audioFormat: request.audioFormat)
                     hooks.status(added == 0 ? tr("Эти видео уже в очереди") : trf("В очередь добавлено видео: %d", added), added == 0)
-                    hooks.added()
+                    if added > 0 { hooks.added() }
                 }
             case .single:
                 hooks.single()
@@ -349,6 +395,7 @@ enum PlaylistFlow {
     /// Puts every video of the playlist into the queue, in its own folder.
     static func enqueue(_ result: PlaylistLink.Contents, list: PlaylistLink,
                                 maxHeight: Int?, audioOnly: Bool, stripAudio: Bool, destination: URL,
+                                videoFormat: VideoFormat = .current, audioFormat: AudioFormat = .current,
                                 queue: DownloadQueue = .shared) -> Int {
         let folder = destination.appendingPathComponent(PlaylistLink.folderName(for: result.title), isDirectory: true)
         let playlist = PlaylistInfo(id: UUID(), title: result.title, listURL: list.listURL,
@@ -357,7 +404,7 @@ enum PlaylistFlow {
         return queue.submit(result.entries.map { entry in
             QueuedDownload(url: entry.url, destination: folder, maxHeight: audioOnly ? nil : maxHeight,
                            audioOnly: audioOnly, stripAudio: stripAudio,
-                           videoFormat: .current, audioFormat: .current,
+                           videoFormat: videoFormat, audioFormat: audioFormat,
                            knownTitle: entry.title,
                            thumbnail: PlaylistLink.thumbnail(forVideoURL: entry.url),
                            playlist: playlist)

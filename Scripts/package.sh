@@ -43,16 +43,16 @@ cp -R "$APP" "$WORK/"
 APP="$WORK/$NAME.app"
 xattr -cr "$APP"
 codesign --force --deep --sign - "$APP"
-codesign --verify --deep --strict "$APP" \
-    && echo "signature: ok" \
-    || echo "signature: verify warned (fine for sharing without notarization)"
+codesign --verify --deep --strict "$APP"
+VERSION="$(plutil -extract CFBundleShortVersionString raw -o - "$APP/Contents/Info.plist")"
 
 BIN="$APP/Contents/Resources/bin"
 for t in yt-dlp ffmpeg deno; do
     if [ -x "$BIN/$t" ]; then
         echo "  $t: $(lipo -archs "$BIN/$t" 2>/dev/null || echo '?')"
     else
-        echo "  WARNING: $t is NOT bundled — recipients would need to install it"
+        echo "Missing required tool: $t" >&2
+        exit 1
     fi
 done
 
@@ -60,9 +60,7 @@ mkdir -p "$OUT"
 
 # ---- zip -------------------------------------------------------------------
 ZIP="$OUT/$NAME.zip"
-rm -f "$ZIP"
-ditto -c -k --keepParent "$APP" "$ZIP"
-echo "→ $ZIP"
+ditto -c -k --keepParent "$APP" "$WORK/$NAME.zip"
 
 # ---- dmg with styled window ----------------------------------------------
 DMG="$OUT/$NAME.dmg"
@@ -102,7 +100,9 @@ fi
 python3 -m dmgbuild --no-hidpi -s "$HERE/dmg-layout.py" \
     -D "app=$APP" -D "shortcut=$SETTINGS_FILE" -D "launcher=$LAUNCH_FILE" -D "background=$WORK/installer.tiff" \
     "$VOL" "$WORK/$NAME.dmg"
-hdiutil verify "$WORK/$NAME.dmg" >/dev/null
+sh "$HERE/verify-installer.sh" "$WORK/$NAME.dmg" "$NAME" "$VERSION"
+mv -f "$WORK/$NAME.zip" "$ZIP"
+echo "→ $ZIP"
 mv -f "$WORK/$NAME.dmg" "$DMG"
 echo "→ $DMG"
 
@@ -115,8 +115,9 @@ if [ "$NAME" = "Scorpena" ] && [ "${SCORPENA_LEGACY_DMG:-0}" = "1" ]; then
     codesign --verify --deep --strict "$LEGACY_STAGE/VideoDownloader.app" \
         || { echo "legacy copy: signature check FAILED"; exit 1; }
     LEGACY_DMG="$OUT/VideoDownloader.dmg"
-    rm -f "$LEGACY_DMG"
     hdiutil create -srcfolder "$LEGACY_STAGE" -volname "VideoDownloader" -fs HFS+ \
-        -format UDZO -imagekey zlib-level=9 "$LEGACY_DMG" >/dev/null
+        -format UDZO -imagekey zlib-level=9 "$WORK/VideoDownloader.dmg" >/dev/null
+    sh "$HERE/verify-installer.sh" "$WORK/VideoDownloader.dmg" VideoDownloader "$VERSION"
+    mv -f "$WORK/VideoDownloader.dmg" "$LEGACY_DMG"
     echo "→ $LEGACY_DMG   (for older versions' in-app update)"
 fi

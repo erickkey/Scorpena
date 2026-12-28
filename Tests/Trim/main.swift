@@ -30,7 +30,7 @@ check(model.manager.approxSizeByHeight.isEmpty && model.manager.approxAudioBytes
       && mainManager.approxSizeByHeight[720] == 944_000, "clearing the clip clears just its own probe")
 check(!model.sectionIsValid, "no link: nothing can be cut")
 LinkField.clip.text = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
-check(!model.sectionIsValid, "link but no times yet: not valid")
+check(!model.sectionIsValid && model.markHint == nil, "no premature error while loading")
 model.startText = "1"; model.startTextEdited()
 model.startText = "1:07"; model.startTextEdited(); model.commitStartText()
 model.endText = "3:00"; model.endTextEdited(); model.commitEndText()
@@ -47,19 +47,37 @@ check(!model.sectionIsValid && model.endText == "abc", "an invalid edit cannot s
 model.endText = "3:00"; model.endTextEdited()
 check(!model.previewReady, "the preview is not ready, and the clip can still be downloaded")
 model.endText = "1:00"; model.endTextEdited()
-check(!model.sectionIsValid, "end before start: not valid")
+check(!model.sectionIsValid && model.markProblem == .inverted && model.markHint != nil, "explain a reversed interval")
 model.endText = "1:07.1"; model.endTextEdited()
-check(!model.sectionIsValid, "a gap under 0.2 s: not valid")
-model.startText = "1,00"; model.startTextEdited()
-model.endText = "1,20"; model.endTextEdited()
-check(model.sectionIsValid && model.section.ytDlpValue == "*1.00-1.20", "a 200 ms clip is valid despite floating-point subtraction")
-model.endText = "1,19"; model.endTextEdited()
-check(!model.sectionIsValid, "a 190 ms clip is still too short")
+check(!model.sectionIsValid && model.markProblem == .tooShort && model.markHint != nil, "explain a gap under half a second")
+model.startText = "1,01"; model.startTextEdited()
+model.endText = "1,51"; model.endTextEdited()
+check(model.canExport && model.section.ytDlpValue == "*1.01-1.51", "exactly 500 ms is valid before the preview opens")
+for end in ["1.21", "1,50"] {
+    model.endText = end; model.endTextEdited()
+    check(!model.canExport && model.markProblem == .tooShort && model.markHint?.hasSuffix("0:01.51") == true,
+          "the end hint accounts for half a second at \(end)")
+}
+model.downloadClip(audioOnly: false, qualityHeight: 0, stripAudio: false, destination: AppSupport.folder)
+check(DownloadQueue.shared.pendingCount == 0, "an invalid typed interval cannot reach the queue")
 model.endText = "garbage"; model.endTextEdited()
 check(!model.sectionIsValid, "unreadable end keeps the old (invalid) value")
 LinkField.clip.text = "не ссылка"
 model.endText = "3:00"; model.endTextEdited()
 check(!model.sectionIsValid, "not a link: not valid")
+LinkField.clip.text = mainLink
+model.startText = "4.50"; model.startTextEdited()
+model.endText = "30"; model.endTextEdited(); model.commitEndText()
+check(model.end == 30 && model.total == 0, "keep a typed end while the duration is unknown")
+model.manager.probeQuality(urlString: mainLink)
+check(model.start == 4.5 && model.end == 19 && model.endText == "0:19" && model.canExport && !model.previewReady,
+      "limit typed end when metadata arrives before the player")
+model.startText = "18.51"; model.startTextEdited()
+check(!model.canExport && model.markProblem == .tooShort && model.markHint?.hasSuffix("0:18.50") == true,
+      "when less than half a second remains the hint moves the start, not the end beyond the video")
+model.startText = "18.50"; model.startTextEdited()
+check(model.canExport && model.section.length == 0.5, "a clip ending on the last instant is allowed")
+LinkField.clip.text = "не ссылка"
 model.nudge(by: 1)   // must not crash without a player
 check(true, "arrow keys without a preview do nothing")
 
@@ -161,6 +179,8 @@ check(waitForPreview { pausedAt(0.35) }, "the player and timeline seek to the pr
 let cachedPlayer = reopened.player
 reopened.dragStart(0.12)
 reopened.dragEnd(0.60)
+check(reopened.section == ClipSection(start: 0.12, end: 0.62) && reopened.canExport,
+      "the end handle stops half a second from the start")
 fromHistory.clipStart = 0.81
 reopened.openFromHistory(fromHistory)
 check(reopened.player === cachedPlayer && reopened.start == 0 && reopened.end == reopened.duration &&
@@ -175,6 +195,11 @@ check(try String(contentsOf: requests) == "start\n", "both openings used one med
 // Use the system player with the cached local fixture, without playing any sound.
 reopened.player?.isMuted = true
 let fullDuration = reopened.duration
+reopened.endText = "99:00"; reopened.endTextEdited(); reopened.commitEndText()
+check(reopened.canExport && reopened.markHint == nil && reopened.end == fullDuration &&
+      reopened.endText == ClipSection.mark(fullDuration), "a typed end beyond the video snaps to its last instant")
+reopened.undoMarks()
+check(reopened.markHint == nil && reopened.canExport, "valid marks clear the hint")
 reopened.dragStart(0.10)
 reopened.dragStart(0.23)
 reopened.dragStart(0.354)
@@ -182,18 +207,18 @@ reopened.finishMarkEdit()
 reopened.dragStart(0.40)
 reopened.finishMarkEdit()
 reopened.dragEnd(1.05)
-reopened.dragEnd(0.85)
+reopened.dragEnd(0.95)
 reopened.finishMarkEdit()
 reopened.seek(to: 1.10)
 reopened.markStartHere()
 check(reopened.end == fullDuration, "a new start past the end moves both marks")
 reopened.undoMarks()
-check(reopened.start == 0.40 && reopened.end == 0.85 && reopened.endText == "0:00.85",
+check(reopened.start == 0.40 && reopened.end == 0.95 && reopened.endText == "0:00.95",
       "one undo restores both marks after setting the start")
 reopened.seek(to: 0.25)
 reopened.markEndHere()
 reopened.undoMarks()
-check(reopened.start == 0.40 && reopened.end == 0.85, "setting the end before the start is also one action")
+check(reopened.start == 0.40 && reopened.end == 0.95, "setting the end before the start is also one action")
 reopened.dragStart(0.12)
 reopened.dragStart(0.40)
 reopened.finishMarkEdit()
@@ -209,6 +234,12 @@ reopened.undoMarks()
 check(reopened.start == 0 && reopened.end == fullDuration, "an empty undo stack does nothing")
 reopened.dragStart(0.35)
 reopened.dragEnd(1.15)
+reopened.finishMarkEdit()
+reopened.endText = "120"; reopened.endTextEdited()
+check(reopened.start == 0.35 && reopened.end == fullDuration && reopened.canExport,
+      "excess end input keeps the chosen start and can be exported immediately")
+reopened.undoMarks()
+check(reopened.end == 1.15 && reopened.start == 0.35, "undo restores the earlier end after automatic clamping")
 reopened.clickTimeline(at: 0.9)
 check(abs(reopened.current - 0.9) < 0.001 && !reopened.isPlaying, "clicking inside seeks without changing the marks")
 reopened.toggleClipPlayback()
@@ -234,17 +265,42 @@ reopened.dragStart(0.15)
 check(reopened.start == 0.15 && reopened.current == 0.15, "only a drag moves the start handle")
 reopened.dragEnd(1.40)
 reopened.dragStart(1.10)
-check(reopened.startText == "0:01.10" && reopened.endText == "0:01.40", "dragged times keep hundredths")
+check(reopened.startText == "0:00.90" && reopened.endText == "0:01.40", "the start handle stops at the 500 ms limit")
 reopened.downloadClip(audioOnly: false, qualityHeight: 0, stripAudio: false, destination: root)
 func submittedClips() -> [QueuedDownload] { DownloadQueue.shared.running.map(\.item) + DownloadQueue.shared.items }
-check(submittedClips().first?.section == ClipSection(start: 1.10, end: 1.40), "the queue receives a 300 ms clip")
+check(submittedClips().first?.section == ClipSection(start: 0.90, end: 1.40), "the queue receives a 500 ms clip")
+reopened.addClip()
+reopened.clickTimeline(at: 0.1)
+reopened.seek(to: 0.6)
+reopened.markEndHere()
+reopened.addClip()
+reopened.seek(to: 0.5)
+reopened.markStartHere()
+reopened.seek(to: 1.05)
+reopened.markEndHere()
+check(reopened.exportTitle == "Скачать 3 фрагмента", "online action counts all selected clips")
+check(reopened.selectedSections == [ClipSection(start: 0.90, end: 1.40), ClipSection(start: 0.1, end: 0.6),
+                                    ClipSection(start: 0.5, end: 1.05)], "hotkeys and pinned sections preserve half-second selections")
+reopened.downloadClip(audioOnly: false, qualityHeight: 0, stripAudio: false, destination: root)
+check(submittedClips().compactMap(\.section) == reopened.selectedSections && submittedClips().count == 3,
+      "new clips from one link are queued in order without duplicating an active clip")
+check(Set(submittedClips().map(\.subtitle)).count == 3, "the queue distinguishes clips by their time ranges")
+let secondFolder = root.appendingPathComponent("Other")
+reopened.downloadClip(audioOnly: false, qualityHeight: 0, stripAudio: false, destination: secondFolder)
+check(submittedClips().filter { $0.destination == secondFolder }.count == 3,
+      "an in-flight batch does not swallow the same three clips in another folder")
+reopened.downloadClip(audioOnly: false, qualityHeight: 0, stripAudio: true, destination: root)
+check(submittedClips().filter(\.stripAudio).count == 3, "a muted copy of each active selection is a distinct export")
+let newCount = submittedClips().count
+reopened.downloadClip(audioOnly: false, qualityHeight: 0, stripAudio: true, destination: root)
+check(reopened.duplicateNote && submittedClips().count == newCount, "identical batches still run only once")
 LinkField.clip.text = "https://example.invalid/Preview-handoff"
 reopened.undoMarks()
 check(reopened.start == 0 && reopened.end == 0, "undo cannot bring marks or a pending edit across links")
 check(!reopened.sectionIsValid && reopened.player == nil && reopened.title == nil && reopened.total == 0 &&
       reopened.start == 0 && reopened.end == 0, "a new video immediately invalidates player, metadata and marks")
 reopened.downloadClip(audioOnly: false, qualityHeight: 0, stripAudio: false, destination: root)
-check(submittedClips().count == 1, "the previous marks cannot be submitted for the new URL")
+check(submittedClips().count == newCount && reopened.pinned.isEmpty, "no marks can be submitted for the new URL")
 reopened.startText = "3.41"; reopened.startTextEdited()
 reopened.endText = "4.62"; reopened.endTextEdited()
 reopened.downloadClip(audioOnly: false, qualityHeight: 0, stripAudio: false, destination: root)
@@ -253,5 +309,55 @@ check(submittedClips().contains { $0.section?.ytDlpValue == "*3.41-4.62" && $0.u
 reopened.shutdown()
 reopened.undoMarks()
 check(reopened.start == 0 && reopened.end == 0, "closing the editor discards all undo steps")
+if let tool = ProcessInfo.processInfo.environment["SCORPENA_TEST_FFMPEG"] {
+    let file = root.appendingPathComponent("history.mp4")
+    let ff = Process()
+    ff.executableURL = URL(fileURLWithPath: tool)
+    ff.arguments = ["-v", "error", "-f", "lavfi", "-i", "color=red:s=64x64:d=4", "-c:v", "libx264", file.path]
+    try ff.run()
+    ff.waitUntilExit()
+    guard ff.terminationStatus == 0, let video = LocalVideo(file) else { fatalError("fixture") }
+    let local = TrimModel()
+    // The chosen track is persisted inside LocalVideo, not in the window preferences.
+    func audioChoice(_ index: Int, mute: Bool = false) throws -> QueuedDownload {
+        var object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(video)) as! [String: Any]
+        object["selectedAudioIndex"] = index
+        let variant = try JSONDecoder().decode(LocalVideo.self, from: JSONSerialization.data(withJSONObject: object))
+        return QueuedDownload(url: video.key, destination: root, maxHeight: nil, audioOnly: false,
+                              stripAudio: mute, videoFormat: .mp4, audioFormat: .mp3,
+                              section: ClipSection(start: 0, end: 1), localVideo: variant)
+    }
+    let first = try audioChoice(0), second = try audioChoice(1)
+    let muted = try audioChoice(0, mute: true), otherMuted = try audioChoice(1, mute: true)
+    check(first.settingsKey != second.settingsKey && muted.settingsKey == otherMuted.settingsKey,
+          "history distinguishes selected audio tracks only when exporting sound")
+    let queue = DownloadQueue.shared
+    check(queue.submit([first, second, muted, otherMuted]) == 3 && queue.submit([first, second, muted]) == 0,
+          "two tracks and one muted video are three different jobs")
+    func online(_ height: Int, _ format: VideoFormat, _ exact: Bool) -> QueuedDownload {
+        QueuedDownload(url: previewLink, destination: root, maxHeight: height, audioOnly: false, stripAudio: false,
+                       videoFormat: format, audioFormat: .mp3, section: ClipSection(start: 0, end: 1), exactHeight: exact)
+    }
+    let variants = [online(720, .mp4, true), online(720, .mp4, false), online(1080, .mp4, true), online(720, .mov, true)]
+    check(queue.submit(variants) == 4 && queue.submit(variants) == 0,
+          "clip format, resolution and exact selection survive a second submission")
+    var entry = HistoryItem(url: video.key, audioOnly: false, date: Date(), localVideo: video, clipStart: 0.5)
+    local.openFromHistory(entry)
+    check(waitForPreview { local.previewReady }, "history opens the local source")
+    let player = local.player
+    local.dragEnd(1.5)
+    local.addClip()
+    local.clickTimeline(at: 2)
+    check(!local.pinned.isEmpty, "multiple local cuts before the second history action")
+    entry.clipStart = 2.25
+    local.openFromHistory(entry)
+    check(local.player === player && local.start == 0 && local.end == local.duration &&
+          local.pinned.isEmpty && !local.addingClip && abs(local.current - 2.25) < 0.02,
+          "reopening the same local source from history clears all cuts and seeks without reloading")
+    local.undoMarks()
+    check(local.pinned.isEmpty && local.start == 0 && local.end == local.duration,
+          "undo cannot resurrect marks from another local history entry")
+    local.shutdown()
+}
 print(fails == 0 ? "ALL OK" : "FAILURES: \(fails)")
 exit(fails == 0 ? 0 : 1)

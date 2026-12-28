@@ -6,12 +6,15 @@ struct DownloadIssue: Equatable {
     var argument: String?
     var date: Date?
     var countries: [String] = []
+    let restartFromBeginning: Bool
 
-    init(_ key: String, argument: String? = nil, date: Date? = nil, countries: [String] = []) {
+    init(_ key: String, argument: String? = nil, date: Date? = nil, countries: [String] = [],
+         restartFromBeginning: Bool = false) {
         self.key = key
         self.argument = argument
         self.date = date
         self.countries = countries
+        self.restartFromBeginning = restartFromBeginning
     }
 
     var text: String {
@@ -57,14 +60,45 @@ struct DownloadIssue: Equatable {
         .init("%@ отклонил скачивание. Если включён VPN, попробуй выключить его и повторить скачивание.", argument: DownloadManager.siteName(link))
     }
 
+    static let resumeUnsupported = DownloadIssue("Сайт не позволяет продолжить загрузку с места остановки.",
+                                                  restartFromBeginning: true)
+    static let resumeFailed = DownloadIssue("Не получилось продолжить загрузку.", restartFromBeginning: true)
+    static let connectionLost = DownloadIssue("Во время скачивания прервалось соединение с сайтом.")
+
+    /// Only diagnose the last failed request. A rejected byte range alone says
+    /// nothing about whether the original file changed.
+    static func resumeIssue(_ log: String, resuming: Bool) -> DownloadIssue? {
+        let text = log.lowercased()
+        guard resuming || text.contains("[download] resuming download at byte") else { return nil }
+        let cause = text.components(separatedBy: "error:").last ?? text
+        if ["remote file has changed", "remote file changed", "source file has changed", "file has changed since"].contains(where: cause.contains) {
+            return .init("Видео на сайте изменилось. Продолжить загрузку невозможно.", restartFromBeginning: true)
+        }
+        if cause.contains("no such file or directory"), cause.contains(".part") {
+            return .init("Недокачанный файл не найден.", restartFromBeginning: true)
+        }
+        if ["does not support resume", "does not support resuming", "does not support byte ranges",
+            "does not support range requests", "doesn't support resuming"].contains(where: cause.contains) {
+            return .resumeUnsupported
+        }
+        if cause.contains("http error 416") || cause.contains("range not satisfiable") ||
+           cause.contains("unable to resume") || cause.contains("cannot resume") { return .resumeFailed }
+        return nil
+    }
+
     static func classify(_ log: String, link: String, canChangeQuality: Bool = true) -> DownloadIssue? {
         let last = log.range(of: "ERROR:", options: [.backwards, .caseInsensitive]).map { String(log[$0.upperBound...]) } ?? log
         let l = last.lowercased()
         func has(_ phrases: String...) -> Bool { phrases.contains(where: l.contains) }
 
-        if has("no space left on device", "disk is full") { return .init("Не хватает места на диске. Освободи место и повтори скачивание.") }
+        if has("no space left on device", "disk is full") { return .init("Не хватает места на диске. Освободи место или выбери другой диск.") }
         if has("permission denied", "read-only file system"), !l.contains("cookie") { return .init("Не получилось записать временный файл.") }
         if has("http error 429", "too many requests", "rate-limit reached") { return .init("Сайт попросил подождать. Попробуй позже.") }
+        if has("http error 503", "503 service unavailable", "server returned 503") { return .init("Сайт временно недоступен. Попробуй позже.") }
+        if has("connection reset by peer", "remote end closed connection", "connection aborted", "connection was lost") {
+            return .connectionLost
+        }
+        if has("internet connection appears to be offline") { return .init("Нет подключения к интернету.") }
         if has("timed out", "timeout error") { return .init("Сайт долго не отвечает. Попробуй позже.") }
         if has("drm protected", "drm-protected", "protected by drm") { return .init("Это видео защищено от скачивания.") }
         if has("this live event will begin", "premieres in ", "premieres at ", "will begin at ", "live event has not started", "is upcoming") {
@@ -90,7 +124,7 @@ struct DownloadIssue: Equatable {
         }
         if has("only for friends", "only available to friends", "only available for friends", "friends only", "friends-only") { return .init("Видео доступно только друзьям автора.") }
         if has("members-only", "join this channel", "paid subscription") { return .init("Для этого видео нужна платная подписка на канал.") }
-        if has("private video", "video is private", "video is password protected") { return .init("Это закрытое видео.") }
+        if has("private video", "video is private", "video is password protected") { return .init("Доступ к этому видео ограничен.") }
         if has("video has been removed", "video has been deleted", "video was removed", "video was deleted", "removed by the uploader") { return .init("Видео удалено.") }
         if DownloadManager.isBotCheck(l), DownloadManager.isYouTubeLink(link) { return .init("YouTube запросил проверку и не дал скачать видео. Повтори скачивание позже или попробуй без VPN, если он включён.") }
         if has("http error 403", "http 403", "403 forbidden") ||
@@ -99,14 +133,19 @@ struct DownloadIssue: Equatable {
             return forbidden(link)
         }
         if let live = liveIssue(in: log, failed: true) { return live }
-        if has("video unavailable", "this video is not available") { return .init("Видео сейчас недоступно.") }
+        let unavailable = l.range(of: #"^\s*\[dailymotion\]\s+\S+:\s*not found\.?\s*$"#,
+                                  options: .regularExpression) != nil
+        let pageMissing = has("unable to download webpage") && has("http error 404", "http error 410")
+        if pageMissing || unavailable || has("video unavailable", "this video is not available", "this video is unavailable") {
+            return .init("Видео сейчас недоступно.")
+        }
         if has("is not a valid url", "unsupported url") { return .init("Не получилось распознать ссылку. Вставь ссылку на страницу с видео.") }
         if log.contains("[generic]"), log.contains("could be a direct video link"),
            has("did not match filter", "does not pass filter", ".unknown_video: invalid data") { return .init("Здесь нет видео или аудио. Нужна другая ссылка.") }
         if has("requested format is not available") {
             return .init(canChangeQuality ? "Не нашёлся формат под выбранное качество. Попробуй «Максимальное»." : "Не получилось скачать видео с этого сайта.")
         }
-        if has("unable to resolve host", "could not resolve host", "could not contact dns", "network is unreachable", "connection refused", "nodename nor servname", "internet connection appears to be offline", "temporary failure in name resolution") {
+        if has("unable to resolve host", "could not resolve host", "could not contact dns", "network is unreachable", "connection refused", "nodename nor servname", "temporary failure in name resolution") {
             return .init("Не получилось связаться с сайтом. Если включён VPN, попробуй его выключить.")
         }
         return nil

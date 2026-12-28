@@ -31,11 +31,15 @@ enum VideoStreamSelection {
     // yt-dlp returns its formats in this order in the probe, worst first.
     static let sortArguments = ["--format-sort-force", "-S", "height,res,hdr,fps"]
 
-    static func formatSelector(height: Int?, exact: Bool, stripAudio: Bool, playlistLimit: Bool = false) -> String {
-        guard let height else { return stripAudio ? "bv*" : "bv*+ba/bv*" }
+    static func formatSelector(height: Int?, exact: Bool, stripAudio: Bool, playlistLimit: Bool = false,
+                               audio: [String] = ["ba"]) -> String {
+        func combined(_ video: String, fallback: String? = nil) -> [String] {
+            audio.map { video + "+" + $0 } + [fallback ?? video]
+        }
+        guard let height else { return stripAudio ? "bv*" : combined("bv*").joined(separator: "/") }
         if exact {
             let video = "bv*[height=\(height)]"
-            return stripAudio ? video : "\(video)+ba/\(video)"
+            return stripAudio ? video : combined(video).joined(separator: "/")
         }
         if playlistLimit {
             let within = "bv*[height<=\(height)]"
@@ -44,12 +48,14 @@ enum VideoStreamSelection {
             // Prefer a source at or below the requested resolution. If there are only larger
             // versions, choose the smallest one for downscaling to the playlist limit.
             let alternatives = [within, above, unknown]
-            return (stripAudio ? alternatives : alternatives.flatMap { ["\($0)+ba", $0] }).joined(separator: "/")
+            return (stripAudio ? alternatives : alternatives.flatMap { combined($0) }).joined(separator: "/")
         }
         let known = "[height<=\(height)]"
         let includingUnknown = "[height<=?\(height)]"
         return stripAudio ? "bv*\(known)/b\(known)/bv*\(includingUnknown)"
-            : "bv*\(known)+ba/b\(known)/bv*\(includingUnknown)+ba/b\(includingUnknown)/bv*\(includingUnknown)"
+            : (combined("bv*" + known, fallback: "b" + known)
+               + combined("bv*" + includingUnknown, fallback: "b" + includingUnknown)
+               + ["bv*" + includingUnknown]).joined(separator: "/")
     }
 
     struct Sizes {
@@ -140,12 +146,12 @@ enum AudioFormat: String, CaseIterable, Identifiable {
 
     /// yt-dlp options for audio-only downloads. MP3 and M4A (AAC audio,
     /// which every Apple app plays) get the cover art and tags; WAV can't carry them.
-    var ytDlpArgs: [String] {
+    func ytDlpArgs(selector: String? = nil) -> [String] {
         let tags = ["--embed-metadata", "--embed-thumbnail", "--convert-thumbnails", "jpg"]
         switch self {
-        case .mp3: return ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "320K"] + tags
-        case .wav: return ["-f", "ba/b", "-x", "--audio-format", "wav"]
-        case .m4a: return ["-f", "ba[ext=m4a]/ba/b", "-x", "--audio-format", "m4a"] + tags
+        case .mp3: return ["-f", selector ?? "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "320K"] + tags
+        case .wav: return ["-f", selector ?? "ba/b", "-x", "--audio-format", "wav"]
+        case .m4a: return ["-f", selector ?? "ba[ext=m4a]/ba/b", "-x", "--audio-format", "m4a"] + tags
         }
     }
 }
@@ -193,10 +199,16 @@ enum SpeedLimit {
 
 /// The part of a video to save instead of all of it (seconds from the start).
 struct ClipSection: Codable, Hashable {
+    static let minimumLength: TimeInterval = 0.5
     var start: Double
     var end: Double
 
     var length: Double { max(0, end - start) }
+
+    var hasMinimumLength: Bool {
+        start.isFinite && end.isFinite && start >= 0 &&
+        Self.hundredths(end) - Self.hundredths(start) >= Self.hundredths(Self.minimumLength)
+    }
 
     // The fields, queue and file name use the same precision as --download-sections.
     static func hundredths(_ seconds: Double) -> Int {
@@ -235,6 +247,77 @@ struct ClipSection: Codable, Hashable {
         return "afade=t=in:d=\(fadeMS)ms,afade=t=out:st=\(fadeOutMS)ms:d=\(fadeMS)ms"
     }
 
+    func downloadArguments(url: String, withAudio: Bool, audioOnly: Bool = false) -> [String] {
+        guard length > 0 else { return [] }
+        let host = URL(string: url)?.host?.lowercased() ?? ""
+        // A segment seek can skip part of the audio or include an earlier
+        // keyframe. Decode a bounded lead-in, then cut on the requested clock.
+        func matches(_ domain: String) -> Bool { host == domain || host.hasSuffix("." + domain) }
+        let vk = DownloadLink.isVK(host: host)
+        let segmented = matches("dailymotion.com") || matches("dai.ly") || matches("dzen.ru")
+        let youtube = matches("youtube.com") || matches("youtu.be") || matches("youtube-nocookie.com")
+        // VK can seek forward to the next five-second segment. Decode up to
+        // two segments ahead of the cut, including for a replacement audio track.
+        let leadSeconds: Int
+        if vk { leadSeconds = 10 }
+        else if segmented { leadSeconds = 30 }
+        else if youtube { leadSeconds = 4 }
+        else if matches("rutube.ru") { leadSeconds = 20 }
+        else { leadSeconds = 0 }
+        let lead = min(Self.hundredths(start), leadSeconds * 100)
+        let range = ClipSection(start: start - Double(lead) / 100, end: end)
+        var args = ["--download-sections", range.ytDlpValue, "--force-keyframes-at-cuts"]
+        var filters = [String]()
+        var audio = [String]()
+        let rebase = vk || segmented || youtube
+        if lead > 0 || rebase {
+            let offset = String(Double(lead) / 100)
+            let seconds = String(Double(Self.hundredths(end) - Self.hundredths(start)) / 100)
+            let trim = "trim=start=\(offset):duration=\(seconds)"
+            // On low-fps video the first decoded frame can be a full frame
+            // later than the cut. Start both delivered streams at time zero.
+            let origin = rebase ? "STARTPTS" : "\(offset)/TB"
+            if !audioOnly { filters.append("-vf \(trim),setpts=PTS-\(origin)") }
+            audio.append("a\(trim),asetpts=PTS-\(origin)")
+        }
+        if withAudio, let fade = audioFadeFilter {
+            audio.append(fade)
+            filters.append("-af " + audio.joined(separator: ","))
+        }
+        if !filters.isEmpty { args += ["--downloader-args", "ffmpeg_o:" + filters.joined(separator: " ")] }
+        return args
+    }
+
+    /// A container with only audio, a late first frame or a missing tail
+    /// can still be a successful FFmpeg exit. Decode just the two edges.
+    func containsPicture(_ file: URL, ffmpeg: String) -> Bool {
+        guard length.isFinite, length > 0 else { return false }
+        let tolerance = min(0.16, max(0.08, length / 4))
+        func frame(atEnd: Bool) -> Bool {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: ffmpeg)
+            let seek = atEnd ? ["-ss", String(max(0, length - tolerance))] : ["-copyts"]
+            let filter = atEnd ? [] : ["-vf", "trim=end=\(min(0.06, length / 2))"]
+            process.arguments = ["-nostdin", "-hide_banner", "-nostats", "-protocol_whitelist", "file"] + seek +
+                ["-i", file.path, "-map", "0:V:0"] + filter +
+                ["-frames:v", "1", "-abort_on", "empty_output", "-f", "null", "-"]
+            process.standardOutput = FileHandle.nullDevice
+            let errors = Pipe()
+            process.standardError = errors
+            do { try process.run() } catch { return false }
+            let log = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            process.waitUntilExit()
+            guard process.terminationReason == .exit, process.terminationStatus == 0 else { return false }
+            // The samples alone don't exclude an overlong cut. Allow for
+            // frame rounding and the encoder padding on the audio stream.
+            if !atEnd, let header = log.split(separator: "\n").first(where: { $0.hasPrefix("  Duration: ") }),
+               let time = header.dropFirst("  Duration: ".count).split(separator: ",").first,
+               let duration = Self.parse(String(time)), abs(duration - length) > tolerance { return false }
+            return true
+        }
+        return frame(atEnd: false) && frame(atEnd: true)
+    }
+
     /// «1:07» or «1:02:03» for the fields of the clip window.
     static func clock(_ t: Double) -> String {
         let s = max(0, Int(t.rounded()))
@@ -262,8 +345,13 @@ struct ClipSection: Codable, Hashable {
 
 /// Identity for comparing downloads. Keep the original URL for playback and for yt-dlp.
 enum DownloadLink {
+    static func isVK(host: String) -> Bool {
+        ["vkvideo.ru", "vk.com", "vk.ru"].contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+
     static func key(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let local = URL(string: trimmed), local.isFileURL { return local.absoluteString }
         let url = DownloadManager.normalizedURLString(trimmed)
         guard !trimmed.isEmpty, var parts = URLComponents(string: url) else { return trimmed }
         // A path, query or fragment can contain a case-sensitive video ID.
@@ -293,9 +381,10 @@ enum DownloadLink {
 extension QueuedDownload {
     /// Everything that makes one file differ from another of the same link.
     var settingsKey: String {
-        [audioOnly ? "a" + audioFormat.rawValue : "v" + videoFormat.rawValue,
+        let audio = stripAudio && !audioOnly ? "mute" : localVideo?.selectedAudioIndex.map { "track-\($0)" } ?? ""
+        return [audioOnly ? "a" + audioFormat.rawValue : "v" + videoFormat.rawValue,
          audioOnly ? "0" : (exactHeight == true ? "exact-" : "") + String(maxHeight ?? 0),
-         stripAudio && !audioOnly ? "mute" : "",
+         audio,
          section?.fileTag ?? ""].joined(separator: "|")
     }
 }
@@ -315,6 +404,9 @@ struct UnfinishedDownload: Codable, Equatable {
     var section: ClipSection? = nil
     var exactHeight: Bool? = nil
     var playlistLimit: Bool? = nil
+    // Older versions used a shared directory. Never adopt anonymous partials by name.
+    var workspaceID: UUID? = nil
+    var restartID: UUID? = nil
 
     private static let key = "unfinishedDownload"
 

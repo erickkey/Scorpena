@@ -2,8 +2,32 @@ import SwiftUI
 import Combine
 
 @main
+enum ScorpenaLaunch {
+    @MainActor static func main() {
+        if AppInstaller.runInstallerIfRequested() { return }
+        // A second executable must not initialise SwiftUI, reset preferences, restore
+        // the queue, clean up a staged update or report a normal installer exit.
+        do {
+            guard let instance = try SingleInstance.acquire(
+                in: AppSupport.folder, background: SingleInstance.isBackground(),
+                onReopen: { MainWindow.shared.show() }
+            ) else { return }
+            _ = AppInstaller.launchProof
+            DiagnosticReporter.reportPreviousCrashIfAny()
+            withExtendedLifetime(instance) { ScorpenaApp.main() }
+        } catch {
+            NSLog("Scorpena launch failed (%ld)", (error as NSError).code)
+            exit(EXIT_FAILURE)
+        }
+    }
+}
+
 struct ScorpenaApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @Environment(\.openWindow) private var openWindow
+    // The main window can be closed while the queue or another panel stays open.
+    @StateObject private var manager = DownloadManager()
+    @StateObject private var updateChecker = UpdateChecker()
 
     init() {
         // The three download forms share this choice for the current launch.
@@ -12,8 +36,10 @@ struct ScorpenaApp: App {
     }
 
     var body: some Scene {
-        WindowGroup {
-            ContentView()
+        let _ = MainWindow.shared.openWindow = openWindow
+        Window(Text(verbatim: Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Scorpena"),
+               id: MainWindow.id) {
+            ContentView(manager: manager, updateChecker: updateChecker)
                 .frame(minWidth: 560, minHeight: 280)
         }
         .defaultSize(width: ContentView.preferredWindowSize.width, height: ContentView.preferredWindowSize.height)
@@ -79,6 +105,16 @@ struct AppMenuCommands: Commands {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // Finder/Dock may deliver a new request to the live process. Its original
+        // arguments describe the first launch, not this event.
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        if !SingleInstance.isBackground(arguments: [], event: event) {
+            MainWindow.shared.show()
+        }
+        return false
+    }
+
     /// This is a single-window utility app — closing that window (the red
     /// traffic light) should quit the app like Calculator or Preview do,
     /// not leave it running with no visible window.
@@ -95,7 +131,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // SwiftUI can suppress the default window after an interrupted session.
+        // Opening a single Window by id is idempotent even during a cold launch.
+        DispatchQueue.main.async {
+            if !MainWindow.shared.didStart {
+                MainWindow.shared.openWindow?(id: MainWindow.id)
+            }
+        }
         DiagnosticReporter.resumeDelivery()
+        let cleanup = DispatchQueue(label: "Scorpena.interruptedCopies", qos: .utility)
+        cleanup.async { FileDelivery.recoverTransfers() }
+        diskMounted = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didMountNotification, object: nil, queue: nil
+        ) { _ in cleanup.async { FileDelivery.recoverTransfers() } }
         // SwiftUI builds its menus a moment after launch, so the clean-up repeats a few times.
         // (Autofill, for instance, is added only once a text field gets focus.)
         // macOS fills Edit in when a menu is opened, so it is trimmed again right then.
@@ -108,7 +156,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuCleanup = NotificationCenter.default.addObserver(
             forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { _ in Self.tidyMenus() }
         ToolAutoUpdater.recoverInterruptedSwap()
-        DiagnosticReporter.reportPreviousCrashIfAny()
         DispatchQueue.main.asyncAfter(deadline: .now() + 25) { DiagnosticReporter.checkBundledTools() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { InstallCleanup.runAfterLaunch() }
         installEscapeToClose()
@@ -118,6 +165,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private var diskMounted: NSObjectProtocol?
     private var languageTitles: AnyCancellable?
     private var menuCleanup: Any?
     private var menuTimer: Timer?
@@ -177,6 +225,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // ⌘W still closes the window although the Window menu is gone.
             if event.keyCode == 13, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
                let window = event.window ?? NSApp.keyWindow, window.styleMask.contains(.closable) {
+                // AppKit dispatches local key monitors on the main thread.
+                let blocked = MainActor.assumeIsolated {
+                    window === MainWindow.shared.window && UpdatePanel.shared.preventUserExit()
+                }
+                if blocked { return nil }
                 window.performClose(nil)
                 return nil
             }
@@ -193,14 +246,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if UpdateChecker.quittingForUpdate { return .terminateNow }
+        if UpdatePanel.shared.preventUserExit() { return .terminateCancel }
         guard QuitWarningPanel.shared.needsWarning else { return .terminateNow }
         QuitWarningPanel.shared.ask { quit in
             NSApp.reply(toApplicationShouldTerminate: quit)
+            if !quit, MainWindow.shared.window?.isVisible != true { MainWindow.shared.show() }
         }
         return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        AppInstaller.recordNormalExit()
         TrimModel.cancelAllCopies()
         DownloadHistory.shared.prune()
     }
